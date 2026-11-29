@@ -161,6 +161,20 @@ export function flowOf(t: Pick<BankTxn, "amount" | "kind"> & Describable): Flow 
     ? "vendor_refund" : "other_receipt";
 }
 
+/** One payment on an income-statement line. */
+export interface FinancePayment {
+  /** ISO date of the payment. */
+  at: string;
+  /** Dollars as a cost: positive for a payment out, negative for a vendor refund. */
+  amount: number;
+  payee: string;
+  memo: string | null;
+  /** Where the line came from: the category set in Mercury, one of this
+   * file's rules, nothing (Uncategorized), or a figure this file derived
+   * (Meta's reported spend, the ads carved out of the card payments). */
+  via: "mercury" | "rule" | "none" | "derived";
+}
+
 export interface FinanceMonth {
   /** year*12 + month, UTC - the same index lib/revenue.ts uses. */
   index: number;
@@ -176,6 +190,12 @@ export interface FinanceMonth {
    * vendor refunds, plus Meta ads that no card payment from Mercury covered. */
   expenses: number;
   byCategory: Record<string, number>;
+  /** The payments behind each `byCategory` line, largest first, so a line
+   * that moved can be explained from the page (owner, 2026-11-29: "why did
+   * contractors and consulting go up? from october?"). The Meta line and
+   * the ads carved out of the card line appear as synthetic entries, so each
+   * list sums to its cell. */
+  payments: Record<string, FinancePayment[]>;
   /** revenue - expenses. */
   netIncome: number | null;
   openingCash: number;
@@ -281,8 +301,9 @@ export function buildFinance({
     /** Paid to the card Meta is billed to; part of `paidOut`. */
     cardPaid: number;
     byCategory: Record<string, number>;
+    payments: Record<string, FinancePayment[]>;
   };
-  const blank = (): Agg => ({ payouts: 0, other: 0, transfers: 0, paidOut: 0, refunds: 0, cardPaid: 0, byCategory: {} });
+  const blank = (): Agg => ({ payouts: 0, other: 0, transfers: 0, paidOut: 0, refunds: 0, cardPaid: 0, byCategory: {}, payments: {} });
   const agg = new Map<number, Agg>();
   /** Without Meta's figures there is nothing to split the card by. */
   const adsKnown = Boolean(adSpend?.ready);
@@ -312,6 +333,13 @@ export function buildFinance({
       else a.paidOut -= t.amount;
       if (card) a.cardPaid -= t.amount;
       a.byCategory[category] = (a.byCategory[category] ?? 0) - t.amount;
+      (a.payments[category] ??= []).push({
+        at: t.at,
+        amount: cents(-t.amount),
+        payee: t.counterparty ?? t.description ?? "Unknown payee",
+        memo: t.memo ?? null,
+        via: card ? "derived" : t.category?.trim() ? "mercury" : ruleCategory(t) ? "rule" : "none",
+      });
     }
   }
 
@@ -358,8 +386,20 @@ export function buildFinance({
     const ads = adsIn(i);
     const cover = carved.get(i) ?? 0;
     const byCategory = { ...a.byCategory };
-    if (ads > 0) byCategory[META_ADS] = ads;
-    if (cover > 0) byCategory[CARD_OTHER] = (byCategory[CARD_OTHER] ?? 0) - cover;
+    const payments: Record<string, FinancePayment[]> = Object.fromEntries(
+      Object.entries(a.payments).map(([k, v]) => [k, [...v].sort((x, y) => y.amount - x.amount)]));
+    const monthStart = new Date(Date.UTC(Math.floor(i / 12), i % 12, 1)).toISOString();
+    if (ads > 0) {
+      byCategory[META_ADS] = ads;
+      payments[META_ADS] = [{ at: monthStart, amount: cents(ads), payee: "Meta (spend reported by Meta Insights)", memo: null, via: "derived" }];
+    }
+    if (cover > 0) {
+      byCategory[CARD_OTHER] = (byCategory[CARD_OTHER] ?? 0) - cover;
+      (payments[CARD_OTHER] ??= []).push({
+        at: monthStart, amount: cents(-cover), payee: "Less: Meta ads covered by these card payments",
+        memo: "Shown on the Meta ads line instead", via: "derived",
+      });
+    }
     const expenses = a.paidOut - a.refunds + ads - cover;
     const rev = revenue.ready ? revenue.byMonth.get(i) ?? 0 : null;
     out.unshift({
@@ -371,6 +411,7 @@ export function buildFinance({
       expenses: cents(expenses),
       byCategory: Object.fromEntries(
         Object.entries(byCategory).map(([k, v]) => [k, cents(v)])),
+      payments,
       netIncome: rev === null ? null : cents(rev - expenses),
       openingCash: cents(opening),
       stripePayouts: cents(a.payouts),

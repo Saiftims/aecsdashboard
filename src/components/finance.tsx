@@ -4,6 +4,7 @@
 import {
   Callout, Card, CardHeader, Note, Section, Stat, StatGrid, Table, type Column,
 } from "@/components/ui";
+import { IncomeStatementLines } from "@/components/finance-lines";
 import { META_ADS, type FinanceMonth, type FinanceResult, type FinanceSummary } from "@/lib/finance";
 
 const usd = (n: number) => `$${Math.round(n).toLocaleString("en-US")}`;
@@ -105,25 +106,25 @@ function BurnBasisNote({ s }: { s: FinanceSummary }) {
 }
 
 function IncomeStatement({ s }: { s: FinanceSummary }) {
-  const rows: React.ReactNode[][] = [
+  const above: React.ReactNode[][] = [
     ["Revenue (Stripe, gross)", ...s.months.map((m) => amt(m.revenue))],
-    ...s.categories.map((c) => [c, ...s.months.map((m) => amt(m.byCategory[c]))]),
+  ];
+  const below: React.ReactNode[][] = [
     ["Total expenses", ...s.months.map((m) => amt(m.expenses))],
     ["Net income (loss)", ...s.months.map((m) => amt(m.netIncome))],
     ["Memo: revenue later refunded", ...s.months.map((m) => amt(m.refunded))],
   ];
   const hasMetaLine = s.categories.includes(META_ADS);
-  const total = 1 + s.categories.length;
   const uncategorizedPct = s.totalExpenses > 0
     ? Math.round((s.uncategorized / s.totalExpenses) * 100) : 0;
   return (
     <Card>
-      <CardHeader title="Income statement" description="Revenue from Stripe, expenses from Mercury" />
-      <Table
+      <CardHeader title="Income statement" description="Revenue from Stripe, expenses from Mercury · click an expense figure to see the payments behind it" />
+      <IncomeStatementLines
+        months={s.months}
+        categories={s.categories}
         headers={monthColumns(s.months)}
-        rows={rows}
-        rowClassName={(i) =>
-          i === 0 || i === total || i === total + 1 ? BOLD : i === total + 2 ? MUTED : undefined}
+        fixedRows={{ above, below, belowClass: (i) => (i < 2 ? BOLD : MUTED) }}
       />
       <Note>
         Revenue is every Stripe charge in the month, gross: refunds are not

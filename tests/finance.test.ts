@@ -149,6 +149,37 @@ describe("buildFinance", () => {
     expect(s.grossBurn).toBe(Math.round(((37_718 + 44_810 + 40_000) / 3) * 100) / 100);
   });
 
+  it("keeps the payments behind every line, and each list sums to its cell", () => {
+    const txns = [
+      txn("2026-10-03", -4_000, { counterparty: "Ontario Inc", memo: "Contractor:Consulting" }),
+      txn("2026-10-17", -4_000, { counterparty: "Ontario Inc", memo: "Contractor:Consulting" }),
+      txn("2026-11-02", -4_000, { counterparty: "Ontario Inc", memo: "Contractor:Consulting" }),
+      txn("2026-11-14", -2_500, { counterparty: "Apricot Inc", category: "Contractors & Consulting" }),
+      txn("2026-11-20", 500, { counterparty: "Apricot Inc", category: "Contractors & Consulting", memo: "Refund of overbilled hours" }),
+      txn("2026-11-16", -12_000, CARD),
+    ];
+    const s = buildFinance({
+      accounts: [{ name: "Checking", balance: 100_000 }], txns, revenue: revenue({}), now: NOW,
+      adSpend: { ready: true, byMonth: new Map([[idx("2026-11"), 3_000]]) },
+    });
+    const nov = month(s, "2026-11");
+    const con = nov.payments["Contractors & Consulting"];
+    expect(con.map((p) => [p.payee, p.amount, p.via])).toEqual([
+      ["Ontario Inc", 4_000, "rule"], ["Apricot Inc", 2_500, "mercury"], ["Apricot Inc", -500, "mercury"],
+    ]);
+    expect(month(s, "2026-10").payments["Contractors & Consulting"]).toHaveLength(2);
+    // Every line's payments add up to the figure in the statement - the Meta
+    // line and the ads carved out of the card line included.
+    for (const m of s.months) {
+      for (const [cat, v] of Object.entries(m.byCategory)) {
+        const sum = (m.payments[cat] ?? []).reduce((acc, p) => acc + p.amount, 0);
+        expect(Math.round(sum * 100) / 100).toBe(v);
+      }
+    }
+    expect(nov.payments[META_ADS][0].via).toBe("derived");
+    expect(nov.payments[CARD_OTHER].map((p) => p.amount)).toEqual([12_000, -3_000]);
+  });
+
   it("carries ads the card has not been paid for yet to the next card payment", () => {
     // October's ads ran with no card payment that month; November's payment
     // covers both months' ads and $4,000 of other purchases.
