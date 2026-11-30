@@ -108,11 +108,16 @@ export default async function SettingsPage() {
           <CardHeader title="Finance" />
           <CardBody className="space-y-3">
             <p className="text-xs text-zinc-500">
-              Which month&apos;s income statement the Executive page reads burn,
-              net burn and runway from. The month is used as it stands, even if it
-              is still running. Clear it to average the last three complete months.
+              How the Executive page reads burn, net burn and runway.
+              <strong> normalized</strong> (default) converts every payee to a
+              monthly rate from its own pay cadence over the last 13 weeks, so a
+              month with three payroll debits or a tax remittance does not
+              distort it; <strong>snapshot</strong> reads one month&apos;s column
+              as it stands; <strong>average</strong> takes the last three
+              complete months.
             </p>
-            <SettingField settingKey="burn_basis_month" type="text" label='Burn basis month (YYYY-MM, e.g. "2026-11"; blank = 3-month average)' defaultValue={settings.burnBasisMonth} />
+            <SettingField settingKey="burn_method" type="text" label="Burn method (normalized / snapshot / average)" defaultValue={settings.burnMethod} />
+            <SettingField settingKey="burn_basis_month" type="text" label='Snapshot month (YYYY-MM, e.g. "2026-11"), used only by the snapshot method' defaultValue={settings.burnBasisMonth} />
           </CardBody>
         </Card>
 

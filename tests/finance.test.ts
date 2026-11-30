@@ -22,8 +22,10 @@ const revenue = (byMonth: Record<string, number>, refunded: Record<string, numbe
 });
 const noStripe = { ready: false, byMonth: new Map<number, number>(), refundedByMonth: new Map<number, number>() };
 
+/** Average mode: these older cases test the statements and the three-month
+ * average, not the normalized run rate, which has its own cases below. */
 const build = (txns: BankTxn[], rev = revenue({}), cash = 100_000) =>
-  buildFinance({ accounts: [{ name: "Checking", balance: cash }], txns, revenue: rev, now: NOW });
+  buildFinance({ accounts: [{ name: "Checking", balance: cash }], txns, revenue: rev, now: NOW, burnMethod: "average" });
 const month = (s: ReturnType<typeof build>, m: string) => s.months.find((x) => x.index === idx(m))!;
 
 describe("flowOf", () => {
@@ -132,6 +134,7 @@ describe("buildFinance", () => {
     ];
     const s = buildFinance({
       accounts: [{ name: "Checking", balance: 100_000 }], txns, revenue: revenue({ "2026-10": 10_000 }), now: NOW,
+      burnMethod: "average",
       adSpend: { ready: true, byMonth: new Map([
         [idx("2026-08"), 7_718], [idx("2026-09"), 4_810], [idx("2026-10"), 9_250],
       ]) },
@@ -286,6 +289,69 @@ describe("buildFinance", () => {
     expect(month(s, "2026-11").partial).toBe(true);
   });
 
+  it("normalizes burn to a run rate: payroll by its cadence, lumps spread, the calendar ignored", () => {
+    // Fortnightly Intuit payroll of $6,000 (+ $1,500 tax each run) on
+    // alternate Fridays: October catches THREE debits (2, 16, 30 Oct),
+    // November so far one (13 Nov). A quarterly tax of $4,500 on 3 Nov. Alex
+    // paid $4,000 on the 1st. A one-off $9,100 consultant on 10 Oct.
+    const PAYROLL = { counterparty: "Intuit", description: "INTUIT 12345; PAYROLL; SILENT WITNESS" };
+    const TAX = { counterparty: "Intuit", description: "INTUIT 12345; TAX; SILENT WITNESS" };
+    const fridays = ["2026-09-04", "2026-09-18", "2026-10-02", "2026-10-16", "2026-10-30", "2026-11-13"];
+    const txns: BankTxn[] = [
+      ...fridays.flatMap((d) => [txn(d, -6_000, PAYROLL), txn(d, -1_500, TAX)]),
+      txn("2026-11-03", -4_500, { counterparty: "EDD", memo: "Q3 payroll tax", category: "Taxes" }),
+      ...["2026-09-01", "2026-10-01", "2026-11-01"].map((d) => txn(d, -4_000, { counterparty: "Ahmad Qoqazeh" })),
+      txn("2026-10-10", -9_100, { counterparty: "One Off Consulting LLC", category: "Contractors & Consulting" }),
+    ];
+    const s = buildFinance({
+      accounts: [{ name: "Checking", balance: 100_000 }], txns, revenue: revenue({ "2026-10": 20_000, "2026-11": 25_000 }), now: NOW,
+    });
+    expect(s.burnMode).toBe("normalized");
+    const n = s.normalized!;
+    const line = (payee: string) => n.lines.find((l) => l.payee === payee)!;
+    // 13 weeks back from 25 Nov is 26 Aug: six payroll runs, every 14 days.
+    expect(line("Intuit (payroll)")).toMatchObject({ payments: 6, method: "biweekly", cadenceDays: 14, monthly: 13_000 });
+    expect(line("Intuit (payroll tax)").monthly).toBe(3_250);
+    expect(line("Ahmad Qoqazeh")).toMatchObject({ payments: 3, method: "monthly", monthly: 4_000 });
+    // Lumps are spread over the 13 weeks, not booked to November or removed.
+    expect(line("EDD")).toMatchObject({ method: "spread", monthly: Math.round(4_500 * 30.4375 / 91 * 100) / 100 });
+    expect(line("One Off Consulting LLC").method).toBe("spread");
+    expect(n.gross).toBe(Math.round((13_000 + 3_250 + 4_000 + (4_500 + 9_100) * 30.4375 / 91) * 100) / 100);
+    expect(s.grossBurn).toBe(n.gross);
+    // The months as they fell differ from each other and from the rate:
+    // October (three runs + the consultant) $35,600, November so far $16,000.
+    expect(month(s, "2026-10").expenses).toBe(6_000 * 3 + 1_500 * 3 + 4_000 + 9_100);
+    expect(s.currentMonthGrossBurn).toBe(6_000 + 1_500 + 4_500 + 4_000);
+    // Net: revenue is the running month prorated (25 days in on the 25th -> 30 days).
+    expect(n.revenue).toBe(30_000);
+    expect(s.netBurn).toBe(Math.round((n.gross - 30_000) * 100) / 100);
+    expect(s.burnBasis).toEqual(["2026-08-26 to 2026-11-25"]);
+  });
+
+  it("normalizes the Chase card by its cadence and takes the Meta ads out of it once", () => {
+    const CARD = { counterparty: "Chase", description: "CHASE CREDIT CRD; EPAY; RAMI HASHISH", category: "Credit & Loan Payments" };
+    const s = buildFinance({
+      accounts: [{ name: "Checking", balance: 100_000 }],
+      txns: [txn("2026-09-29", -12_000, CARD), txn("2026-10-29", -12_000, CARD), txn("2026-11-24", -12_000, CARD)],
+      revenue: revenue({}), now: NOW,
+      adSpend: { ready: true, byMonth: new Map([[idx("2026-08"), 8_000], [idx("2026-09"), 9_000], [idx("2026-10"), 10_000], [idx("2026-11"), 7_000]]) },
+    });
+    const n = s.normalized!;
+    expect(n.byCategory[META_ADS]).toBe(9_000); // avg of Aug-Oct, the complete months
+    expect(n.byCategory[CARD_OTHER]).toBe(3_000); // $12k monthly card payments less $9k ads
+    expect(n.gross).toBe(12_000);
+  });
+
+  it("falls back to the average when nothing was paid in the window", () => {
+    const s = buildFinance({
+      accounts: [{ name: "Checking", balance: 100_000 }],
+      txns: [txn("2026-06-10", -40_000, { category: "Payroll" }), txn("2026-07-10", -50_000, { category: "Payroll" })],
+      revenue: revenue({}), now: NOW,
+    });
+    expect(s.normalized).toBeNull();
+    expect(s.burnMode).toBe("average");
+  });
+
   it("reads burn from one month's column, as it stands, when a basis month is set", () => {
     const txns = [
       txn("2026-08-10", -30_000), txn("2026-09-10", -40_000),
@@ -294,7 +360,7 @@ describe("buildFinance", () => {
     const rev = revenue({ "2026-08": 10_000, "2026-09": 12_000, "2026-10": 20_000, "2026-11": 25_000 });
     // November is still running on NOW (the 25th): taken to date, not prorated.
     const s = buildFinance({
-      accounts: [{ name: "Checking", balance: 100_000 }], txns, revenue: rev, now: NOW, burnBasisMonth: "2026-11",
+      accounts: [{ name: "Checking", balance: 100_000 }], txns, revenue: rev, now: NOW, burnMethod: "snapshot", burnBasisMonth: "2026-11",
     });
     expect(s.burnMode).toBe("snapshot");
     expect(s.burnBasis).toEqual(["Nov 2026"]);
@@ -308,7 +374,7 @@ describe("buildFinance", () => {
 
     // A complete month reads the same way and is not flagged partial.
     const oct = buildFinance({
-      accounts: [{ name: "Checking", balance: 100_000 }], txns, revenue: rev, now: NOW, burnBasisMonth: "2026-10",
+      accounts: [{ name: "Checking", balance: 100_000 }], txns, revenue: rev, now: NOW, burnMethod: "snapshot", burnBasisMonth: "2026-10",
     });
     expect(oct.burnBasisPartial).toBe(false);
     expect(oct.grossBurn).toBe(56_000);
@@ -319,7 +385,7 @@ describe("buildFinance", () => {
     const txns = [txn("2026-09-10", -40_000), txn("2026-10-10", -50_000)];
     for (const bad of ["2025-01", "2027-03", "", "november"]) {
       const s = buildFinance({
-        accounts: [{ name: "Checking", balance: 100_000 }], txns, revenue: revenue({}), now: NOW, burnBasisMonth: bad,
+        accounts: [{ name: "Checking", balance: 100_000 }], txns, revenue: revenue({}), now: NOW, burnMethod: "snapshot", burnBasisMonth: bad,
       });
       expect(s.burnMode).toBe("average");
       expect(s.burnBasis).toEqual(["Sep 2026", "Oct 2026"]);

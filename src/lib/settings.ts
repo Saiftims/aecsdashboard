@@ -38,9 +38,15 @@ export interface GtmSettings {
    * `stretch`, a second set of numbers drawn as a stretch line - no fallback,
    * a month without one has no stretch. */
   monthlyTargetsByMonth: Record<string, MonthlyTargetEntry>;
-  /** The month ("YYYY-MM") whose income statement the Executive page's burn,
-   * net burn and runway are read from (owner, 2026-11-27: "use the november
-   * snapshot"). Empty = the average of the last three complete months. */
+  /** How the Executive page reads burn, net burn and runway. "normalized"
+   * (owner, 2026-11-30: a snapshot month "is overstated ... removing stuff
+   * like taxes and the pay periods so its normalized") rates every payee
+   * from its own cadence over a trailing 13 weeks; "snapshot" reads the
+   * `burnBasisMonth` column as it stands; "average" the last three complete
+   * months. */
+  burnMethod: "normalized" | "snapshot" | "average";
+  /** In snapshot mode, the month ("YYYY-MM") whose income statement column
+   * is read (owner, 2026-11-27: "use the november snapshot"). */
   burnBasisMonth: string;
   /** Paid-ads spend for the current month and the share of MQLs (and so of new
    * subscribers) those ads get credit for. Drives CAC in the unit economics. */
@@ -120,6 +126,7 @@ export const DEFAULT_SETTINGS: GtmSettings = {
     },
     "2027-01": { mqls: 250, demos: 80, newFirms: 26, cases: 165, revenue: 44500 },
   },
+  burnMethod: "normalized",
   burnBasisMonth: "2026-11",
   monthlyAdSpend: 7500,
   adSpendByMonth: { "2026-07": 5856, "2026-08": 7718, "2026-09": 4810 },
@@ -173,6 +180,7 @@ const KEY_MAP: Record<string, keyof GtmSettings> = {
   monthly_cases_target: "monthlyCasesTarget",
   monthly_revenue_target: "monthlyRevenueTarget",
   monthly_targets_by_month: "monthlyTargetsByMonth",
+  burn_method: "burnMethod",
   burn_basis_month: "burnBasisMonth",
   monthly_ad_spend: "monthlyAdSpend",
   ad_spend_by_month: "adSpendByMonth",
@@ -232,6 +240,8 @@ export async function loadSettings(): Promise<GtmSettings> {
   // A month key or nothing; anything else (a typo, a number) means "average".
   out.burnBasisMonth = /^\d{4}-(0[1-9]|1[0-2])$/.test(String(out.burnBasisMonth ?? "").trim())
     ? String(out.burnBasisMonth).trim() : "";
+  const method = String(out.burnMethod ?? "").trim().toLowerCase();
+  out.burnMethod = method === "snapshot" || method === "average" ? method : "normalized";
   if (typeof out.adSpendByMonth === "string") {
     try { out.adSpendByMonth = JSON.parse(out.adSpendByMonth); } catch { out.adSpendByMonth = DEFAULT_SETTINGS.adSpendByMonth; }
   }

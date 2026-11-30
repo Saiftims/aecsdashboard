@@ -2,10 +2,12 @@
  * then an income statement and a cash statement by month. All figures come
  * from lib/finance.ts; this file only lays them out. */
 import {
-  Callout, Card, CardHeader, Note, Section, Stat, StatGrid, Table, type Column,
+  Callout, Card, CardHeader, Cell, Note, Section, Stat, StatGrid, Table, type Column,
 } from "@/components/ui";
 import { IncomeStatementLines } from "@/components/finance-lines";
-import { META_ADS, type FinanceMonth, type FinanceResult, type FinanceSummary } from "@/lib/finance";
+import {
+  META_ADS, type FinanceMonth, type FinanceResult, type FinanceSummary, type NormalizedLine,
+} from "@/lib/finance";
 
 const usd = (n: number) => `$${Math.round(n).toLocaleString("en-US")}`;
 
@@ -43,20 +45,30 @@ const MUTED = "text-zinc-500 dark:text-zinc-400";
 
 function Tiles({ s }: { s: FinanceSummary }) {
   const snapshot = s.burnMode === "snapshot";
-  const basis = snapshot
+  const normalized = s.burnMode === "normalized";
+  const basis = normalized
+    ? "normalized run rate, last 13 weeks"
+    : snapshot
     ? `${s.burnBasis[0]}${s.burnBasisPartial ? " to date" : ""}`
     : s.burnBasis.length ? `avg of ${basisText(s.burnBasis)}` : "no complete month yet";
   const notBurning = s.netBurn !== null && s.netBurn <= 0;
   const signed = (net: number) => (net <= 0 ? `+${usd(-net)}` : usd(net));
-  // Context beside the headline. In snapshot mode that is the three-month
-  // average the snapshot replaced; in average mode it is the latest complete
-  // month, because an average of three hides a spend that stepped up in one.
-  const last = !snapshot && s.burnBasis.length ? s.months.filter((m) => !m.partial).at(-1) : undefined;
+  // Context beside the headline. Normalized: the running month as it stands
+  // and the three-month average, so the reader sees what the rate smoothed.
+  // Snapshot: the average it replaced. Average: the latest complete month,
+  // because an average of three hides a spend that stepped up in one.
+  const cur = s.months.at(-1);
+  const curName = cur?.label.split(" ")[0];
+  const last = s.burnMode === "average" && s.burnBasis.length ? s.months.filter((m) => !m.partial).at(-1) : undefined;
   const lastName = last?.label.split(" ")[0];
-  const lastGross = snapshot
+  const lastGross = normalized
+    ? `${s.currentMonthGrossBurn !== null ? ` · ${curName} to date ${usd(s.currentMonthGrossBurn)}` : ""}${s.averageGrossBurn !== null ? ` · 3-mo avg ${usd(s.averageGrossBurn)}` : ""}`
+    : snapshot
     ? (s.averageGrossBurn !== null ? ` · 3-mo avg ${usd(s.averageGrossBurn)}` : "")
     : last ? ` · ${lastName} ${usd(last.expenses)}` : "";
-  const lastNet = snapshot
+  const lastNet = normalized
+    ? `${s.currentMonthNetBurn !== null ? ` · ${curName} to date ${signed(s.currentMonthNetBurn)}` : ""}${s.averageNetBurn !== null ? ` · 3-mo avg ${signed(s.averageNetBurn)}` : ""}`
+    : snapshot
     ? (s.averageNetBurn !== null ? ` · 3-mo avg ${signed(s.averageNetBurn)}` : "")
     : last && last.netIncome !== null ? ` · ${lastName} ${signed(-last.netIncome)}` : "";
   return (
@@ -92,6 +104,7 @@ function Tiles({ s }: { s: FinanceSummary }) {
 }
 
 function BurnBasisNote({ s }: { s: FinanceSummary }) {
+  if (s.burnMode === "normalized") return <NormalizedBurnCard s={s} />;
   if (s.burnMode !== "snapshot") return null;
   const m = s.burnBasis[0];
   return (
@@ -99,9 +112,62 @@ function BurnBasisNote({ s }: { s: FinanceSummary }) {
       Burn, net burn and runway are read from the {m} column of the income
       statement below{s.burnBasisPartial
         ? `, as it stands today - ${m} is still running and nothing is prorated, so runway will shorten as the month's remaining bills land`
-        : ""}. Change the month, or clear it to use a three-month average, in
-      Settings.
+        : ""}. Switch the burn method in Settings to normalize it instead.
     </Note>
+  );
+}
+
+const METHOD_LABEL: Record<NormalizedLine["method"], string> = {
+  weekly: "weekly", biweekly: "every 2 weeks", monthly: "monthly", spread: "spread over 13 wks",
+  ads: "Meta reported", card_other: "card less ads",
+};
+
+/** How the normalized rate was built, payee by payee, so the headline can
+ * be audited from the page. */
+function NormalizedBurnCard({ s }: { s: FinanceSummary }) {
+  const n = s.normalized;
+  if (!n) return null;
+  const from = new Date(n.from).toLocaleDateString("en-US", { month: "short", day: "numeric", timeZone: "UTC" });
+  const to = new Date(n.to).toLocaleDateString("en-US", { month: "short", day: "numeric", timeZone: "UTC" });
+  const rows: React.ReactNode[][] = n.lines.map((l) => [
+    <Cell key="p" sub={l.category}>{l.payee}</Cell>,
+    l.payments ? String(l.payments) : "-",
+    amt(l.total),
+    <Cell key="m" sub={l.note}>{METHOD_LABEL[l.method]}</Cell>,
+    amt(l.monthly),
+  ]);
+  rows.push(["Gross burn / month", "", "", "", amt(n.gross)]);
+  if (n.revenue !== null) {
+    rows.push([<Cell key="r" sub={n.revenueNote}>Less: revenue run rate (Stripe, gross)</Cell>, "", "", "", amt(-n.revenue)]);
+    rows.push(["Net burn / month", "", "", "", amt(n.net)]);
+  }
+  const fixed = n.revenue !== null ? 3 : 1;
+  return (
+    <Card>
+      <CardHeader
+        title="How burn is normalized"
+        description={`Every payment out of Mercury from ${from} to ${to} (13 weeks), each payee rated at its own cadence`}
+      />
+      <Table
+        headers={["Payee", { label: "Payments", align: "right" }, { label: "Paid in window", align: "right" }, "Rated as", { label: "Per month", align: "right" }]}
+        rows={rows}
+        dense
+        rowClassName={(i) => (i >= rows.length - fixed && i !== rows.length - 2 ? BOLD : i === rows.length - 2 ? MUTED : undefined)}
+      />
+      <Note>
+        A payee paid weekly, fortnightly or monthly counts its average payment
+        times 52/12, 26/12 or 1 a month, so a calendar month that caught three
+        payroll debits instead of two reads the same as one that caught two.
+        Anything without a cadence - a single payment, an irregular one, or
+        many small charges days apart - is spread evenly over the 13 weeks: a
+        quarterly tax paid once in the window counts a third per month rather
+        than all in the month it left. Meta ads are Meta&apos;s own figure,
+        averaged over the last complete months; the card they are billed to is
+        rated like any payee with that amount taken out, so the ads are counted
+        once. The tiles above use these rates; the income statement below still
+        shows each month as it actually fell.
+      </Note>
+    </Card>
   );
 }
 

@@ -21,7 +21,7 @@ export default async function ExecutivePage() {
     // The bank balance, payroll totals and runway are the one thing on the
     // dashboard not open to every signed-in user: executives only, and the
     // bank is not even called for anyone else.
-    user.role === "executive" ? financeSummary({ burnBasisMonth: settings.burnBasisMonth }) : null,
+    user.role === "executive" ? financeSummary({ burnBasisMonth: settings.burnBasisMonth, burnMethod: settings.burnMethod }) : null,
   ]);
   const fmtMoney = (n: number | null) =>
     n === null ? "-" : `$${Math.round(n).toLocaleString()}`;
