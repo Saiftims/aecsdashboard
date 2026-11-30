@@ -301,6 +301,17 @@ export async function systemHealth(): Promise<SystemHealth> {
     "Have the rep open the Read.ai connect link again (/api/readai/connect?key=READAI_CONNECT_KEY) - reconnecting stores a new token and re-reads anything missed.",
     unread.map((a) => ({ id: a.email, label: a.email, detail: `last read ${a.last_poll_at?.slice(0, 16) ?? "never"}${a.error ? ` · ${a.error.slice(0, 120)}` : ""}` })), 1, 1);
 
+  // A call Read.ai delivered that never became a HubSpot note. The feed
+  // stays green while this happens: on 2026-11-30 Anthropic retired the
+  // model the reader used, every call 404'd, and nothing said so.
+  const { data: unreadCalls } = await sb.from("readai_meetings").select("session_id, title, owner_email, started_at, error, attempts")
+    .in("status", ["error", "received"]).gte("received_at", new Date(now - 14 * 24 * HOUR).toISOString())
+    .lt("received_at", new Date(now - HOUR / 2).toISOString()).order("received_at", { ascending: false }).limit(50);
+  mk("readai_calls_unread", "Recorded calls not written to HubSpot", "Read.ai delivered these calls but reading them failed, so the firm has no note, no CMS / intake fields, no next-step task and no Slack line. If every row carries the same Anthropic error the reader itself is broken (a retired model, a rejected parameter, the API key).",
+    "Read the error. An 'anthropic -> 404 ... was retired' means the default model in env.ts (or ANTHROPIC_MODEL) must move to a current one; once fixed the cron re-reads them, and a row that used up its five attempts needs `attempts` set back to 0.",
+    ((unreadCalls ?? []) as { session_id: string; title: string | null; owner_email: string | null; started_at: string | null; error: string | null; attempts: number }[])
+      .map((r) => ({ id: r.session_id, label: r.title ?? r.session_id, detail: `${r.started_at?.slice(0, 16) ?? "?"} · ${r.owner_email ?? "?"} · ${r.attempts} attempts · ${(r.error ?? "not processed yet").slice(0, 140)}` })), 1, 1);
+
   // Firms with a case or signup but no domain - their next case will drop.
   const noDomain = companies.filter((c) => !c.domain && (c.first_case_at || c.signed_up_at));
   mk("firm_no_domain", "Customer firms with no domain", "The account-id fallback is the email domain, so these firms' cases cannot be matched and silently drop.",

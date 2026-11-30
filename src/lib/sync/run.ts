@@ -191,6 +191,10 @@ async function runKind(sb: Sb, kind: SyncKind): Promise<Record<string, unknown>>
     const retry = await syncReadAi();
     const poll = await pollConnected({ maxPerAccount: 3, deadline: Math.min(Date.now() + 80_000, t0 + 150_000) });
     const backfill = await backfillPending({ maxPerAccount: 4, deadline: Math.min(Date.now() + 200_000, t0 + 220_000) });
+    // The reader being down (retired model, rejected parameter, bad key) is
+    // a failed run, not a statistic: every call is going unread. Thrown
+    // after the poll so new calls are still stored and wait their turn.
+    if (retry.reader_down) throw new Error(`Read.ai calls are not being read - the Claude request is rejected for every call: ${retry.reader_down}`);
     return { ...retry, poll, backfill };
   }
   throw new Error(`unknown sync kind ${kind satisfies never}`);

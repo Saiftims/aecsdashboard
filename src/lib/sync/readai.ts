@@ -221,6 +221,22 @@ export function parseModelJson(text: string): unknown {
   return JSON.parse(body.slice(start, end + 1));
 }
 
+/** The reader itself is broken, not this one meeting: a retired model, a
+ * rejected request parameter, a revoked key. Every call fails the same way
+ * until someone changes the code or the key, so it must not be spent as one
+ * of a meeting's five attempts and it must fail the run out loud. On
+ * 2026-11-30 Anthropic retired `claude-sonnet-4-5`; each call 404'd, the
+ * run still reported ok, and six calls quietly used up their retries. */
+export class ReaderDownError extends Error {}
+
+/** Which Anthropic answers mean "broken for every meeting". A 400 is only
+ * that when it names the model or a parameter - an over-long transcript is
+ * also a 400 and belongs to the one meeting. */
+export function isReaderDown(status: number, body: string): boolean {
+  if (status === 401 || status === 403 || status === 404) return true;
+  return status === 400 && /deprecated|not supported|not_found|model:/i.test(body);
+}
+
 async function askClaude(system: string, user: string): Promise<string> {
   const key = env.anthropicApiKey();
   if (!key) throw new Error("ANTHROPIC_API_KEY is not set");
@@ -230,19 +246,29 @@ async function askClaude(system: string, user: string): Promise<string> {
     const res = await fetch("https://api.anthropic.com/v1/messages", {
       method: "POST",
       headers: { "x-api-key": key, "anthropic-version": "2023-06-01", "content-type": "application/json" },
+      // No `temperature`: Claude 4.7 and later answer 400 to it. The model
+      // thinks before it writes and the thinking counts toward max_tokens,
+      // so the limit is far above the ~1k tokens the JSON itself needs.
       body: JSON.stringify({
-        model: env.anthropicModel(), max_tokens: 2000, temperature: 0,
+        model: env.anthropicModel(), max_tokens: 16000, output_config: { effort: "medium" },
         system, messages: [{ role: "user", content: user }],
       }),
-      signal: AbortSignal.timeout(120_000),
+      signal: AbortSignal.timeout(180_000),
     });
     if ((res.status === 429 || res.status === 529) && attempt < 2) {
       await new Promise((r) => setTimeout(r, Math.min(Number(res.headers.get("retry-after")) || 10 * (attempt + 1), 30) * 1000));
       continue;
     }
-    if (!res.ok) throw new Error(`anthropic -> ${res.status}: ${(await res.text()).slice(0, 300)}`);
-    const data = await res.json() as { content?: { type: string; text?: string }[] };
-    return (data.content ?? []).filter((c) => c.type === "text").map((c) => c.text ?? "").join("");
+    if (!res.ok) {
+      const body = (await res.text()).slice(0, 300);
+      const msg = `anthropic -> ${res.status}: ${body}`;
+      throw isReaderDown(res.status, body) ? new ReaderDownError(msg) : new Error(msg);
+    }
+    const data = await res.json() as { content?: { type: string; text?: string }[]; stop_reason?: string };
+    // Read by block type: a reply can open with thinking blocks.
+    const text = (data.content ?? []).filter((c) => c.type === "text").map((c) => c.text ?? "").join("");
+    if (!text.trim()) throw new Error(`anthropic returned no text (stop_reason ${data.stop_reason ?? "unknown"})`);
+    return text;
   }
 }
 
@@ -843,7 +869,10 @@ export async function processMeeting(sessionId: string): Promise<Record<string, 
     return { status: "synced", firm: x.firm_name, company: r.company?.id, deal: r.deal?.id, contacts: r.contacts.length, created: { contacts: r.contactsCreated, company: r.companyCreated }, writes: w.writes, fields_new: w.acct.fields_new, fields_set: w.acct.fields_set, properties: propNotes };
   } catch (e) {
     const msg = e instanceof Error ? e.message : String(e);
-    await sb.from("readai_meetings").update({ ...bump, status: "error", error: msg.slice(0, 1000) }).eq("session_id", sessionId);
+    // A broken reader is not this meeting's fault: leave its attempts unspent
+    // so it is read the moment the reader works again.
+    const spent = e instanceof ReaderDownError ? { processed_at: bump.processed_at } : bump;
+    await sb.from("readai_meetings").update({ ...spent, status: "error", error: msg.slice(0, 1000) }).eq("session_id", sessionId);
     throw e;
   }
 }
@@ -856,7 +885,7 @@ export async function syncReadAi(): Promise<Record<string, unknown>> {
   const { data } = await must("readai_meetings pending",
     sb.from("readai_meetings").select("session_id,status,attempts").in("status", ["received", "error"]).lt("attempts", 5)
       .order("received_at", { ascending: true }).limit(10));
-  const out = { pending: (data ?? []).length, synced: 0, skipped: 0, failed: 0, errors: [] as string[] };
+  const out = { pending: (data ?? []).length, synced: 0, skipped: 0, failed: 0, errors: [] as string[], reader_down: null as string | null };
   for (const row of (data ?? []) as { session_id: string }[]) {
     try {
       const r = await processMeeting(row.session_id);
@@ -864,6 +893,8 @@ export async function syncReadAi(): Promise<Record<string, unknown>> {
     } catch (e) {
       out.failed++;
       out.errors.push(`${row.session_id}: ${e instanceof Error ? e.message : String(e)}`.slice(0, 300));
+      // The rest would fail identically; the caller fails the run with this.
+      if (e instanceof ReaderDownError) { out.reader_down = e.message; break; }
     }
   }
   // A missing key is a configuration problem worth failing the run over;

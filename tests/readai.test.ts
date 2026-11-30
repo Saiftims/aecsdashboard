@@ -161,6 +161,20 @@ describe("history import", async () => {
     expect(isConnectableEmail("x@notsilentwitness.ai")).toBe(false);
   });
 
+  it("tells a broken reader from one bad meeting", async () => {
+    const { isReaderDown } = await import("@/lib/sync/readai");
+    // 2026-11-30: the model was retired and every call answered this.
+    expect(isReaderDown(404, '{"type":"error","error":{"type":"not_found_error","message":"model: claude-sonnet-4-5 was not found. It was retired on 2026-11-30."}}')).toBe(true);
+    // The replacement model rejects a parameter the old one took.
+    expect(isReaderDown(400, '{"type":"error","error":{"type":"invalid_request_error","message":"`temperature` is deprecated for this model."}}')).toBe(true);
+    expect(isReaderDown(401, "invalid x-api-key")).toBe(true);
+    // One over-long transcript is that meeting's problem, and a busy API is nobody's.
+    expect(isReaderDown(400, '{"type":"error","error":{"type":"invalid_request_error","message":"prompt is too long: 1200000 tokens > 1000000 maximum"}}')).toBe(false);
+    expect(isReaderDown(429, "rate limited")).toBe(false);
+    expect(isReaderDown(529, "overloaded")).toBe(false);
+    expect(isReaderDown(500, "internal error")).toBe(false);
+  });
+
   it("reads the account email out of the id_token and builds a valid PKCE pair", () => {
     const payload = Buffer.from(JSON.stringify({ email: "Chris@SilentWitness.ai", name: "Chris" })).toString("base64url");
     expect(identityFromIdToken(`h.${payload}.s`)).toEqual({ email: "chris@silentwitness.ai", name: "Chris" });

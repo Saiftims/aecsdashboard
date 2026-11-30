@@ -42,7 +42,10 @@ export const env = {
   hubspotWritesEnabled: () => clean("HUBSPOT_APPLY") === "true",
   /** Anthropic key for transcript extraction (Read.ai call notes). */
   anthropicApiKey: () => clean("ANTHROPIC_API_KEY"),
-  anthropicModel: () => clean("ANTHROPIC_MODEL") || "claude-sonnet-4-5",
+  // Anthropic RETIRES models (claude-sonnet-4-5 went on 2026-11-30 and every
+  // call 404'd). claude-sonnet-5-5 is promised until at least 2027-09-28;
+  // see docs.anthropic.com/en/docs/about-claude/model-deprecations.
+  anthropicModel: () => clean("ANTHROPIC_MODEL") || "claude-sonnet-5-5",
   /** Read.ai webhook signing keys (base64, shown once when each webhook is
    * created). Comma-separated: every Read.ai user webhook has its own key,
    * so one per rep pointing at the same URL. Verifies `X-Read-Signature`. */
