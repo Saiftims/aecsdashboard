@@ -220,6 +220,8 @@ export function slotFacts(
 /** One invitee's booking as the sync judged it (returned in full by a dry run). */
 export interface DemoJudgement {
   email: string;
+  /** The invitee's name as booked - what the calendar title carries. */
+  name: string;
   dealId: string;
   dealName: string | null;
   stage: string | null;
@@ -360,7 +362,7 @@ export async function syncCalendly(opts: { dryRun?: boolean } = {}) {
     });
     const plan = planOutcomeWrite({ verdict: verdict.outcome, hasUpcoming: !!p.nextUpcoming, curCompleted, curOutcome });
     judgements.push({
-      email, dealId: deal.hubspot_id, dealName: deal.name, stage: deal.stage,
+      email, name: p.name, dealId: deal.hubspot_id, dealName: deal.name, stage: deal.stage,
       slots: p.slots, nextUpcoming: p.nextUpcoming, verdict, curCompleted, curOutcome,
     });
     if (opts.dryRun) continue;
