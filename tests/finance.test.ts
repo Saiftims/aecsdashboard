@@ -302,33 +302,54 @@ describe("buildFinance", () => {
       txn("2026-11-03", -4_500, { counterparty: "EDD", memo: "Q3 payroll tax", category: "Taxes" }),
       ...["2026-09-01", "2026-10-01", "2026-11-01"].map((d) => txn(d, -4_000, { counterparty: "Ahmad Qoqazeh" })),
       txn("2026-10-10", -9_100, { counterparty: "One Off Consulting LLC", category: "Contractors & Consulting" }),
+      // A contractor whose rate went up: November's actual is what counts.
+      txn("2026-10-05", -5_000, { counterparty: "Ontario Inc", memo: "Contractor:Consulting" }),
+      txn("2026-11-05", -6_000, { counterparty: "Ontario Inc", memo: "Contractor:Consulting" }),
+      // Apricot was paid in November but is excluded going forward.
+      txn("2026-11-02", -7_840, { counterparty: "Apricot Inc", memo: "Contractor:Consulting" }),
     ];
     const s = buildFinance({
       accounts: [{ name: "Checking", balance: 100_000 }], txns, revenue: revenue({ "2026-10": 20_000, "2026-11": 25_000 }), now: NOW,
+      excludedPayees: ["Apricot"],
     });
     expect(s.burnMode).toBe("normalized");
     const n = s.normalized!;
-    const line = (payee: string) => n.lines.find((l) => l.payee === payee)!;
+    const line = (payee: string) => n.lines.find((l) => l.payee === payee);
     // 13 weeks back from 25 Nov is 26 Aug: six payroll runs, every 14 days.
     expect(line("Intuit (payroll)")).toMatchObject({ payments: 6, method: "biweekly", cadenceDays: 14, monthly: 13_000 });
-    expect(line("Intuit (payroll tax)").monthly).toBe(3_250);
+    expect(line("Intuit (payroll tax)")!.monthly).toBe(3_250);
     expect(line("Ahmad Qoqazeh")).toMatchObject({ payments: 3, method: "monthly", monthly: 4_000 });
-    // Lumps are spread over the 13 weeks, not booked to November or removed.
+    // A tax lump is spread over the 13 weeks, not booked to November or removed.
     expect(line("EDD")).toMatchObject({ method: "spread", monthly: Math.round(4_500 * 30.4375 / 91 * 100) / 100 });
-    expect(line("One Off Consulting LLC").method).toBe("spread");
-    expect(n.gross).toBe(Math.round((13_000 + 3_250 + 4_000 + (4_500 + 9_100) * 30.4375 / 91) * 100) / 100);
+    // Everything else is NOVEMBER'S ACTUAL (owner, 2026-11-30: "keep
+    // everything else like meta etc as actuals for the month"): the October
+    // consultant is gone, Ontario counts its November $6,000 not an average.
+    expect(line("One Off Consulting LLC")).toBeUndefined();
+    expect(line("Ontario Inc")).toMatchObject({ method: "actual", payments: 1, monthly: 6_000 });
+    // Apricot is listed at $0 so the omission is visible.
+    expect(line("Apricot Inc")).toMatchObject({ method: "excluded", monthly: 0, total: 7_840 });
+    expect(n.gross).toBe(Math.round((13_000 + 3_250 + 4_000 + 6_000 + 4_500 * 30.4375 / 91) * 100) / 100);
     expect(s.grossBurn).toBe(n.gross);
     // The months as they fell differ from each other and from the rate:
-    // October (three runs + the consultant) $35,600, November so far $16,000.
-    expect(month(s, "2026-10").expenses).toBe(6_000 * 3 + 1_500 * 3 + 4_000 + 9_100);
-    expect(s.currentMonthGrossBurn).toBe(6_000 + 1_500 + 4_500 + 4_000);
+    // October (three runs + the consultants) $40,600, November so far $29,840.
+    expect(month(s, "2026-10").expenses).toBe(6_000 * 3 + 1_500 * 3 + 4_000 + 9_100 + 5_000);
+    expect(s.currentMonthGrossBurn).toBe(6_000 + 1_500 + 4_500 + 4_000 + 6_000 + 7_840);
     // Net: revenue is the running month prorated (25 days in on the 25th -> 30 days).
     expect(n.revenue).toBe(30_000);
     expect(s.netBurn).toBe(Math.round((n.gross - 30_000) * 100) / 100);
     expect(s.burnBasis).toEqual(["2026-08-26 to 2026-11-25"]);
   });
 
-  it("normalizes the Chase card by its cadence and takes the Meta ads out of it once", () => {
+  it("reads the non-normalized lines from the last complete month until the running one is 24 days in", () => {
+    const ONTARIO = { counterparty: "Ontario Inc", memo: "Contractor:Consulting" };
+    const txns = [txn("2026-10-05", -5_000, ONTARIO), txn("2026-11-05", -6_000, ONTARIO)];
+    const early = buildFinance({ accounts: [], txns, revenue: revenue({}), now: new Date("2026-11-10T12:00:00Z") });
+    expect(early.normalized!.lines.find((l) => l.payee === "Ontario Inc")).toMatchObject({ method: "actual", monthly: 5_000 });
+    const late = buildFinance({ accounts: [], txns, revenue: revenue({}), now: new Date("2026-11-24T12:00:00Z") });
+    expect(late.normalized!.lines.find((l) => l.payee === "Ontario Inc")).toMatchObject({ method: "actual", monthly: 6_000 });
+  });
+
+  it("takes the Chase card at the month's actual payments and the Meta ads out of it once", () => {
     const CARD = { counterparty: "Chase", description: "CHASE CREDIT CRD; EPAY; RAMI HASHISH", category: "Credit & Loan Payments" };
     const s = buildFinance({
       accounts: [{ name: "Checking", balance: 100_000 }],

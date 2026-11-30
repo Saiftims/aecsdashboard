@@ -109,15 +109,17 @@ export default async function SettingsPage() {
           <CardBody className="space-y-3">
             <p className="text-xs text-zinc-500">
               How the Executive page reads burn, net burn and runway.
-              <strong> normalized</strong> (default) converts every payee to a
-              monthly rate from its own pay cadence over the last 13 weeks, so a
-              month with three payroll debits or a tax remittance does not
-              distort it; <strong>snapshot</strong> reads one month&apos;s column
-              as it stands; <strong>average</strong> takes the last three
-              complete months.
+              <strong> normalized</strong> (default) rates payroll and taxes
+              from their own cadence over the last 13 weeks, so a month with
+              three payroll debits or a tax remittance does not distort it,
+              and takes everything else - Meta, contractors, software - at
+              its actual for the month; <strong>snapshot</strong> reads one
+              month&apos;s column as it stands; <strong>average</strong> takes
+              the last three complete months.
             </p>
             <SettingField settingKey="burn_method" type="text" label="Burn method (normalized / snapshot / average)" defaultValue={settings.burnMethod} />
             <SettingField settingKey="burn_basis_month" type="text" label='Snapshot month (YYYY-MM, e.g. "2026-11"), used only by the snapshot method' defaultValue={settings.burnBasisMonth} />
+            <SettingField settingKey="burn_excluded_payees" type="text" label="Payees excluded from burn going forward (comma-separated, matched on the start of the payee name; the income statement still shows them)" defaultValue={settings.burnExcludedPayees.join(", ")} />
           </CardBody>
         </Card>
 

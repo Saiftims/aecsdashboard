@@ -48,6 +48,11 @@ export interface GtmSettings {
   /** In snapshot mode, the month ("YYYY-MM") whose income statement column
    * is read (owner, 2026-11-27: "use the november snapshot"). */
   burnBasisMonth: string;
+  /** Payees left OUT of the burn run rate because the company has stopped
+   * paying them (owner, 2026-11-30: "remove apricot going forward on burn").
+   * Case-insensitive match on the start of the payee / counterparty name.
+   * The income statement still shows what they were paid. */
+  burnExcludedPayees: string[];
   /** Paid-ads spend for the current month and the share of MQLs (and so of new
    * subscribers) those ads get credit for. Drives CAC in the unit economics. */
   monthlyAdSpend: number;
@@ -128,6 +133,7 @@ export const DEFAULT_SETTINGS: GtmSettings = {
   },
   burnMethod: "normalized",
   burnBasisMonth: "2026-11",
+  burnExcludedPayees: ["Apricot"],
   monthlyAdSpend: 7500,
   adSpendByMonth: { "2026-07": 5856, "2026-08": 7718, "2026-09": 4810 },
   adLeadSharePct: 95,
@@ -182,6 +188,7 @@ const KEY_MAP: Record<string, keyof GtmSettings> = {
   monthly_targets_by_month: "monthlyTargetsByMonth",
   burn_method: "burnMethod",
   burn_basis_month: "burnBasisMonth",
+  burn_excluded_payees: "burnExcludedPayees",
   monthly_ad_spend: "monthlyAdSpend",
   ad_spend_by_month: "adSpendByMonth",
   ad_lead_share_pct: "adLeadSharePct",
@@ -242,6 +249,19 @@ export async function loadSettings(): Promise<GtmSettings> {
     ? String(out.burnBasisMonth).trim() : "";
   const method = String(out.burnMethod ?? "").trim().toLowerCase();
   out.burnMethod = method === "snapshot" || method === "average" ? method : "normalized";
+  // A JSON array or a comma-separated string; blanks dropped. An empty
+  // string means "exclude nobody", so it is NOT replaced by the default.
+  {
+    let raw: unknown = out.burnExcludedPayees;
+    if (typeof raw === "string") {
+      const s = raw.trim();
+      if (s.startsWith("[")) { try { raw = JSON.parse(s); } catch { raw = s.split(","); } }
+      else raw = s.split(",");
+    }
+    out.burnExcludedPayees = Array.isArray(raw)
+      ? raw.map((x) => String(x).trim()).filter(Boolean)
+      : DEFAULT_SETTINGS.burnExcludedPayees;
+  }
   if (typeof out.adSpendByMonth === "string") {
     try { out.adSpendByMonth = JSON.parse(out.adSpendByMonth); } catch { out.adSpendByMonth = DEFAULT_SETTINGS.adSpendByMonth; }
   }

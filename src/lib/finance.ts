@@ -223,7 +223,7 @@ export interface NormalizedLine {
   /** Days between payments, where a cadence was found. */
   cadenceDays: number | null;
   /** How `monthly` was derived - see `normalizeBurn`. */
-  method: "weekly" | "biweekly" | "monthly" | "spread" | "ads" | "card_other";
+  method: "weekly" | "biweekly" | "monthly" | "spread" | "actual" | "ads" | "card_other" | "excluded";
   /** The monthly rate this line contributes. */
   monthly: number;
   note: string;
@@ -316,6 +316,11 @@ const DAYS_PER_MONTH = 30.4375;
  * quarterly, so neither a third pay debit nor a tax remittance lands whole in
  * the figure. */
 export const NORMALIZE_WINDOW_DAYS = 91;
+/** Day of the month from which the non-normalized lines (contractors,
+ * software, the card) read the RUNNING month's actuals rather than the last
+ * complete month's: vendors bill on different days, so a half-month would
+ * double some and miss others. */
+export const ACTUAL_FROM_DAY = 24;
 
 /** Intuit debits "PAYROLL" (net pay) and "TAX" (what it remits) under one
  * counterparty; they are different things and are rated separately. */
@@ -333,38 +338,74 @@ const median = (xs: number[]) => {
   return s.length % 2 ? s[(s.length - 1) / 2] : (s[s.length / 2 - 1] + s[s.length / 2]) / 2;
 };
 
+/** Is this payee a tax remittance? Mercury's "Taxes" category, Intuit's
+ * TAX debits, or a tax agency by name. Taxes and payroll are the only lines
+ * the normalizer rates by cadence - everything else is the month's actual. */
+function isTaxPayee(t: Describable & Pick<BankTxn, "category">): boolean {
+  if (/\btax/i.test(t.category ?? "")) return true;
+  const name = `${t.counterparty ?? ""} ${t.description ?? ""}`;
+  return /\b(tax|irs|edd|franchise tax|us treasury|dept\.? of revenue|department of revenue)\b/i.test(name);
+}
+
+/** Payee name, lower-cased, starts with one of the excluded names. */
+function isExcludedPayee(t: Describable, excluded: string[]): boolean {
+  if (!excluded.length) return false;
+  const name = payeeOf(t).toLowerCase();
+  const cp = (t.counterparty ?? "").trim().toLowerCase();
+  return excluded.some((x) => {
+    const e = x.trim().toLowerCase();
+    return e && (name.startsWith(e) || cp.startsWith(e));
+  });
+}
+
 /** Monthly burn as a RUN RATE rather than whatever a calendar month caught
  * (owner, 2026-11-30: a November with three payroll debits and a tax
  * remittance read $58k against a $45k average - "need a more accurate burn
- * figure removing stuff like taxes and the pay periods so its normalized").
+ * figure removing stuff like taxes and the pay periods so its normalized";
+ * then "i only want it normalized to stuff like taxes and payroll periods
+ * ... keep everything else like meta etc as actuals for the month").
  *
- * Every payment out of the bank in the trailing 13 weeks is grouped by payee
- * and the payee is converted to a monthly rate from its OWN cadence:
+ * Two kinds of line:
  *
- *  - paid every week / fortnight / month (median gap 5-9 / 10-18 / 19-45
- *    days, two or more payments): average payment x 52/12, 26/12 or 1. This
- *    is what fixes payroll - a fortnightly run is 2.17 a month whether the
- *    calendar put two or three debits in the month;
- *  - anything else - one payment, or an irregular one, or many small ones
- *    days apart - is SPREAD over the window (total x 30.44 / 91). A quarterly
- *    tax paid once in the window therefore counts a third per month: it is
- *    real money and is not removed, just not booked to one month;
- *  - Meta ads are the RUNNING month's spend as Meta reports it, prorated to
- *    a full month (the last complete month until day 7) - the budget as it
- *    is now, never a past average, because a budget change is meant to
- *    show at once (owner, 2026-11-30);
- *  - the Chase card Meta is billed to is rated like any payee, and the ads
- *    rate is taken out of it so the ads are counted once, on their own line.
+ *  PAYROLL AND TAXES are rated by their OWN cadence over the trailing 13
+ *  weeks. Paid every week / fortnight / month (median gap 5-9 / 10-18 /
+ *  19-45 days, two or more payments): average payment x 52/12, 26/12 or 1.
+ *  This is what fixes payroll - a fortnightly run is 2.17 a month whether
+ *  the calendar put two or three debits in the month. Anything without a
+ *  cadence - one payment, an irregular one - is SPREAD over the window
+ *  (total x 30.44 / 91): a quarterly tax paid once counts a third per month,
+ *  real money not removed, just not booked to one month.
+ *
+ *  EVERYTHING ELSE - contractors, software, the card, Meta - is the month's
+ *  ACTUAL, not an average: the running month once it is `ACTUAL_FROM_DAY`
+ *  days in (most monthly vendors have billed by then), else the last
+ *  complete month. Meta, which spends daily, is the running month prorated
+ *  to a full month from day 7 - the budget as it is now, so a change shows
+ *  at once. The Chase card Meta is billed to is the month's card payments
+ *  less that ads figure, so the ads are counted once, on their own line.
+ *
+ *  EXCLUDED payees (`excludedPayees`, Settings > Finance; Apricot since
+ *  2026-11-30) are listed at $0 so the omission is visible, whatever they
+ *  were paid. The income statement still shows them as they fell.
  *
  * Revenue for the net figure is the running month prorated to a full month
  * (ten days in or more), else the last complete month. */
-export function normalizeBurn({ txns, revenue, adSpend, now, nowIdx }: {
+export function normalizeBurn({ txns, revenue, adSpend, now, nowIdx, excludedPayees = [] }: {
   txns: BankTxn[]; revenue: RevenueByMonth; adSpend?: AdSpendByMonth; now: Date; nowIdx: number;
+  excludedPayees?: string[];
 }): NormalizedBurn | null {
   const to = now.getTime();
   const from = to - NORMALIZE_WINDOW_DAYS * DAY_MS;
   const adsKnown = Boolean(adSpend?.ready);
-  type Group = { category: string; payee: string; card: boolean; costs: number[]; dates: number[] };
+  const dayOfMonth = now.getUTCDate();
+  const daysInMonth = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() + 1, 0)).getUTCDate();
+  /** The month whose actuals the non-normalized lines are read from. */
+  const actualIdx = dayOfMonth >= ACTUAL_FROM_DAY ? nowIdx : nowIdx - 1;
+
+  type Group = {
+    category: string; payee: string; card: boolean; excluded: boolean; normalized: boolean;
+    costs: number[]; dates: number[]; byMonth: Map<number, { total: number; n: number }>;
+  };
   const groups = new Map<string, Group>();
   for (const t of txns) {
     const ms = Date.parse(t.at);
@@ -375,15 +416,27 @@ export function normalizeBurn({ txns, revenue, adSpend, now, nowIdx }: {
     const category = card ? CARD_OTHER : categoryOf(t);
     const payee = card ? "Chase card (Meta's card) payments" : payeeOf(t);
     const key = `${category}|${payee.toLowerCase()}`;
-    const g = groups.get(key) ?? { category, payee, card, costs: [], dates: [] };
+    const g = groups.get(key) ?? {
+      category, payee, card,
+      excluded: !card && isExcludedPayee(t, excludedPayees),
+      normalized: !card && (category === PAYROLL || isTaxPayee(t)),
+      costs: [] as number[], dates: [] as number[], byMonth: new Map<number, { total: number; n: number }>(),
+    };
     groups.set(key, g);
     g.costs.push(-t.amount);
     if (t.amount < 0) g.dates.push(ms);
+    const mi = monthIndexOf(t.at)!;
+    const m = g.byMonth.get(mi) ?? { total: 0, n: 0 };
+    m.total += -t.amount;
+    if (t.amount < 0) m.n += 1;
+    g.byMonth.set(mi, m);
   }
   if (!groups.size && !(adsKnown && (adSpend!.byMonth.get(nowIdx) ?? 0) > 0)) return null;
 
   const spread = (total: number) => total * DAYS_PER_MONTH / NORMALIZE_WINDOW_DAYS;
-  const rate = (g: Group): Pick<NormalizedLine, "method" | "monthly" | "cadenceDays" | "note"> => {
+  const money = (n: number) => `$${Math.round(n).toLocaleString("en-US")}`;
+  type Rated = Pick<NormalizedLine, "method" | "monthly" | "cadenceDays" | "note" | "payments" | "total">;
+  const byCadence = (g: Group): Rated => {
     const total = g.costs.reduce((s, x) => s + x, 0);
     const n = g.dates.length;
     const dates = [...g.dates].sort((a, b) => a - b);
@@ -396,24 +449,47 @@ export function normalizeBurn({ txns, revenue, adSpend, now, nowIdx }: {
     if (perMonth && n >= 2) {
       const avg = total / n;
       return {
-        method: perMonth.method, monthly: avg * perMonth.k, cadenceDays: Math.round(gap!),
-        note: `${n} payments ${perMonth.word} (every ${Math.round(gap!)} days), avg $${Math.round(avg).toLocaleString("en-US")} x ${perMonth.k.toFixed(2)}`,
+        method: perMonth.method, monthly: avg * perMonth.k, cadenceDays: Math.round(gap!), payments: n, total: cents(total),
+        note: `${n} payments ${perMonth.word} (every ${Math.round(gap!)} days), avg ${money(avg)} x ${perMonth.k.toFixed(2)}`,
       };
     }
     return {
-      method: "spread", monthly: spread(total), cadenceDays: gap === null ? null : Math.round(gap),
+      method: "spread", monthly: spread(total), cadenceDays: gap === null ? null : Math.round(gap), payments: n, total: cents(total),
       note: n <= 1 ? "one payment in the window, spread over 13 weeks"
         : `${n} payments with no regular cadence, spread over 13 weeks`,
+    };
+  };
+  const byActual = (g: Group): Rated | null => {
+    const m = g.byMonth.get(actualIdx);
+    if (!m || !m.total) return null;
+    return {
+      method: "actual", monthly: m.total, cadenceDays: null, payments: m.n, total: cents(m.total),
+      note: actualIdx === nowIdx
+        ? `${monthLabel(nowIdx)} actual, ${m.n} payment${m.n === 1 ? "" : "s"}${m.total !== g.costs.reduce((s, x) => s + x, 0) ? ` (${money(g.costs.reduce((s, x) => s + x, 0))} over the 13 weeks)` : ""}`
+        : `${monthLabel(actualIdx)} actual, the last complete month (too early in ${monthLabel(nowIdx)})`,
     };
   };
 
   const lines: NormalizedLine[] = [];
   let cardMonthly = 0;
+  let cardPayments = 0;
   for (const g of groups.values()) {
-    const r = rate(g);
-    const total = cents(g.costs.reduce((s, x) => s + x, 0));
-    if (g.card) { cardMonthly += r.monthly; continue; }
-    lines.push({ category: g.category, payee: g.payee, payments: g.dates.length, total, ...r, monthly: cents(r.monthly) });
+    const windowTotal = cents(g.costs.reduce((s, x) => s + x, 0));
+    if (g.excluded) {
+      lines.push({
+        category: g.category, payee: g.payee, payments: g.dates.length, total: windowTotal, cadenceDays: null,
+        method: "excluded", monthly: 0, note: `excluded from burn going forward (Settings > Finance); ${money(windowTotal)} paid in the window`,
+      });
+      continue;
+    }
+    if (g.card) {
+      const r = byActual(g);
+      if (r) { cardMonthly += r.monthly; cardPayments = r.payments; }
+      continue;
+    }
+    const r = g.normalized ? byCadence(g) : byActual(g);
+    if (!r) continue;
+    lines.push({ category: g.category, payee: g.payee, ...r, monthly: cents(r.monthly) });
   }
 
   // Meta: the CURRENT month's spend, prorated to a full month - never an
@@ -423,13 +499,11 @@ export function normalizeBurn({ txns, revenue, adSpend, now, nowIdx }: {
   // complete month stands in.
   let adsMonthly = 0;
   if (adsKnown) {
-    const dayOfMonth = now.getUTCDate();
-    const daysInMonth = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() + 1, 0)).getUTCDate();
     const current = adSpend!.byMonth.get(nowIdx) ?? 0;
     const last = adSpend!.byMonth.get(nowIdx - 1) ?? 0;
     if (current > 0 && dayOfMonth >= 7) {
       adsMonthly = current / dayOfMonth * daysInMonth;
-      lines.push({ category: META_ADS, payee: "Meta (spend reported by Meta Insights)", payments: 1, total: cents(current), cadenceDays: null, method: "ads", monthly: cents(adsMonthly), note: `${monthLabel(nowIdx)} to date ($${Math.round(current).toLocaleString("en-US")} in ${dayOfMonth} days) prorated to ${daysInMonth} days - the current budget, not a past average` });
+      lines.push({ category: META_ADS, payee: "Meta (spend reported by Meta Insights)", payments: 1, total: cents(current), cadenceDays: null, method: "ads", monthly: cents(adsMonthly), note: `${monthLabel(nowIdx)} to date (${money(current)} in ${dayOfMonth} days) prorated to ${daysInMonth} days - the current budget, not a past average` });
     } else if (last > 0) {
       adsMonthly = last;
       lines.push({ category: META_ADS, payee: "Meta (spend reported by Meta Insights)", payments: 1, total: cents(last), cadenceDays: null, method: "ads", monthly: cents(adsMonthly), note: `${monthLabel(nowIdx - 1)}, the last complete month (too early in ${monthLabel(nowIdx)} to prorate)` });
@@ -438,9 +512,9 @@ export function normalizeBurn({ txns, revenue, adSpend, now, nowIdx }: {
   if (cardMonthly > 0) {
     const other = Math.max(0, cardMonthly - adsMonthly);
     lines.push({
-      category: CARD_OTHER, payee: "Chase card, less the Meta ads it carries", payments: groups.get(`${CARD_OTHER}|chase card (meta's card) payments`)?.dates.length ?? 0,
+      category: CARD_OTHER, payee: "Chase card, less the Meta ads it carries", payments: cardPayments,
       total: cents(cardMonthly), cadenceDays: null, method: "card_other", monthly: cents(other),
-      note: `card payments rated at $${Math.round(cardMonthly).toLocaleString("en-US")}/mo less $${Math.round(adsMonthly).toLocaleString("en-US")}/mo of ads shown on the Meta line`,
+      note: `${monthLabel(actualIdx)} card payments of ${money(cardMonthly)} less ${money(adsMonthly)}/mo of ads shown on the Meta line`,
     });
   }
   lines.sort((a, b) => b.monthly - a.monthly);
@@ -475,7 +549,7 @@ export function normalizeBurn({ txns, revenue, adSpend, now, nowIdx }: {
  * argument, so it is the part the tests exercise. */
 export function buildFinance({
   accounts, txns, revenue, adSpend, cardPaidFromBankSince = CARD_PAID_FROM_MERCURY_SINCE,
-  now = new Date(), months = 6, burnBasisMonth = "", burnMethod = "normalized",
+  now = new Date(), months = 6, burnBasisMonth = "", burnMethod = "normalized", excludedPayees = [],
 }: {
   accounts: { name: string; balance: number }[];
   txns: BankTxn[];
@@ -494,6 +568,8 @@ export function buildFinance({
   /** How the burn tiles are read; see `FinanceSummary.burnMode`. Normalized
    * with nothing in the window falls back to the average. */
   burnMethod?: BurnMethod;
+  /** Payees left out of the normalized burn (see `normalizeBurn`). */
+  excludedPayees?: string[];
 }): FinanceSummary {
   const cash = cents(accounts.reduce((s, a) => s + a.balance, 0));
   const nowIdx = monthIndexOf(now.toISOString())!;
@@ -652,7 +728,7 @@ export function buildFinance({
     ? cents(mean(avgBasis.map((m) => m.expenses - (m.revenue ?? 0)))) : null;
 
   const current = out.at(-1);
-  const normalized = normalizeBurn({ txns, revenue, adSpend, now, nowIdx });
+  const normalized = normalizeBurn({ txns, revenue, adSpend, now, nowIdx, excludedPayees });
 
   // Snapshot: one month's column, read as it stands. The month has to be on
   // the statement; a key for a month that is not falls back to the average.
@@ -719,8 +795,8 @@ async function loadAdSpend(): Promise<AdSpendByMonth> {
 /** Read Mercury live and Stripe revenue from the cache, and build the
  * statements. Never throws: a bank outage is reported, not propagated. */
 export async function financeSummary(
-  { now = new Date(), burnBasisMonth = "", burnMethod = "normalized" }:
-  { now?: Date; burnBasisMonth?: string; burnMethod?: BurnMethod } = {},
+  { now = new Date(), burnBasisMonth = "", burnMethod = "normalized", excludedPayees = [] }:
+  { now?: Date; burnBasisMonth?: string; burnMethod?: BurnMethod; excludedPayees?: string[] } = {},
 ): Promise<FinanceResult> {
   if (!mercuryConfigured()) return { status: "off" };
   try {
@@ -768,6 +844,7 @@ export async function financeSummary(
         now,
         burnBasisMonth,
         burnMethod,
+        excludedPayees,
       }),
     };
   } catch (e) {

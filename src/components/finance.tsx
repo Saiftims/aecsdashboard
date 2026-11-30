@@ -119,7 +119,7 @@ function BurnBasisNote({ s }: { s: FinanceSummary }) {
 
 const METHOD_LABEL: Record<NormalizedLine["method"], string> = {
   weekly: "weekly", biweekly: "every 2 weeks", monthly: "monthly", spread: "spread over 13 wks",
-  ads: "Meta reported", card_other: "card less ads",
+  actual: "month's actual", ads: "Meta reported", card_other: "card less ads", excluded: "excluded",
 };
 
 /** How the normalized rate was built, payee by payee, so the headline can
@@ -146,27 +146,30 @@ function NormalizedBurnCard({ s }: { s: FinanceSummary }) {
     <Card>
       <CardHeader
         title="How burn is normalized"
-        description={`Every payment out of Mercury from ${from} to ${to} (13 weeks), each payee rated at its own cadence`}
+        description={`Payroll and taxes rated at their own cadence over ${from} to ${to} (13 weeks); everything else at the month's actual`}
       />
       <Table
-        headers={["Payee", { label: "Payments", align: "right" }, { label: "Paid in window", align: "right" }, "Rated as", { label: "Per month", align: "right" }]}
+        headers={["Payee", { label: "Payments", align: "right" }, { label: "Paid", align: "right" }, "Rated as", { label: "Per month", align: "right" }]}
         rows={rows}
         dense
-        rowClassName={(i) => (i >= rows.length - fixed && i !== rows.length - 2 ? BOLD : i === rows.length - 2 ? MUTED : undefined)}
+        rowClassName={(i) => (i >= rows.length - fixed && i !== rows.length - 2 ? BOLD : i === rows.length - 2 ? MUTED : n.lines[i]?.method === "excluded" ? MUTED : undefined)}
       />
       <Note>
-        A payee paid weekly, fortnightly or monthly counts its average payment
-        times 52/12, 26/12 or 1 a month, so a calendar month that caught three
-        payroll debits instead of two reads the same as one that caught two.
-        Anything without a cadence - a single payment, an irregular one, or
-        many small charges days apart - is spread evenly over the 13 weeks: a
-        quarterly tax paid once in the window counts a third per month rather
-        than all in the month it left. Meta ads are NOT averaged: the line is
-        this month&apos;s spend as Meta reports it, prorated to a full month,
-        so a budget change shows at once; the card they are billed to is rated
-        like any payee with that amount taken out, so the ads are counted
-        once. The tiles above use these rates; the income statement below still
-        shows each month as it actually fell.
+        Only payroll and taxes are normalized. A payroll or tax payee paid
+        weekly, fortnightly or monthly counts its average payment times 52/12,
+        26/12 or 1 a month, so a calendar month that caught three payroll
+        debits instead of two reads the same as one that caught two; one
+        without a cadence - a quarterly remittance - is spread evenly over the
+        13 weeks rather than booked to the month it left. Everything else is
+        the month&apos;s actual: Meta is this month&apos;s spend as Meta
+        reports it, prorated to a full month, so a budget change shows at
+        once; contractors, software and the card are what the month was
+        actually charged (this month from the 24th, else the last complete
+        month), with Meta&apos;s figure taken out of the card so the ads count
+        once. Payees marked excluded are no longer being paid and are left out
+        going forward (Settings &gt; Finance). The tiles above use these
+        rates; the income statement below still shows each month as it
+        actually fell.
       </Note>
     </Card>
   );
