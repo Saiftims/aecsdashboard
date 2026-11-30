@@ -337,9 +337,21 @@ describe("buildFinance", () => {
       adSpend: { ready: true, byMonth: new Map([[idx("2026-08"), 8_000], [idx("2026-09"), 9_000], [idx("2026-10"), 10_000], [idx("2026-11"), 7_000]]) },
     });
     const n = s.normalized!;
-    expect(n.byCategory[META_ADS]).toBe(9_000); // avg of Aug-Oct, the complete months
-    expect(n.byCategory[CARD_OTHER]).toBe(3_000); // $12k monthly card payments less $9k ads
+    // Meta is the CURRENT month prorated ($7k in 25 days -> $8.4k), never the
+    // Aug-Oct average ($9k): a budget change shows at once.
+    expect(n.byCategory[META_ADS]).toBe(8_400);
+    expect(n.byCategory[CARD_OTHER]).toBe(3_600); // $12k monthly card payments less $8.4k ads
     expect(n.gross).toBe(12_000);
+  });
+
+  it("uses the last complete month of Meta spend in the first week, when there is nothing to prorate", () => {
+    const s = buildFinance({
+      accounts: [{ name: "Checking", balance: 100_000 }],
+      txns: [txn("2026-10-10", -1_000, { category: "Payroll" }), txn("2026-11-10", -1_000, { category: "Payroll" })],
+      revenue: revenue({}), now: new Date("2026-12-03T12:00:00Z"),
+      adSpend: { ready: true, byMonth: new Map([[idx("2026-10"), 9_000], [idx("2026-11"), 12_000], [idx("2026-12"), 900]]) },
+    });
+    expect(s.normalized!.byCategory[META_ADS]).toBe(12_000);
   });
 
   it("falls back to the average when nothing was paid in the window", () => {

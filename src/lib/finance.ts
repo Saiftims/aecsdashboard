@@ -349,8 +349,10 @@ const median = (xs: number[]) => {
  *    days apart - is SPREAD over the window (total x 30.44 / 91). A quarterly
  *    tax paid once in the window therefore counts a third per month: it is
  *    real money and is not removed, just not booked to one month;
- *  - Meta ads are what Meta reports, averaged over the last three complete
- *    months (or the running month prorated when there is none);
+ *  - Meta ads are the RUNNING month's spend as Meta reports it, prorated to
+ *    a full month (the last complete month until day 7) - the budget as it
+ *    is now, never a past average, because a budget change is meant to
+ *    show at once (owner, 2026-11-30);
  *  - the Chase card Meta is billed to is rated like any payee, and the ads
  *    rate is taken out of it so the ads are counted once, on their own line.
  *
@@ -414,20 +416,23 @@ export function normalizeBurn({ txns, revenue, adSpend, now, nowIdx }: {
     lines.push({ category: g.category, payee: g.payee, payments: g.dates.length, total, ...r, monthly: cents(r.monthly) });
   }
 
-  // Meta: the last three complete months Meta reported anything, else the
-  // running month prorated.
+  // Meta: the CURRENT month's spend, prorated to a full month - never an
+  // average of past months (owner, 2026-11-30: "we did increase and expect
+  // to keep it the same"; a trailing average lags every budget change). The
+  // first week of a month is too short to prorate, so until day 7 the last
+  // complete month stands in.
   let adsMonthly = 0;
   if (adsKnown) {
-    const past = [nowIdx - 1, nowIdx - 2, nowIdx - 3].map((i) => adSpend!.byMonth.get(i) ?? 0).filter((v) => v > 0);
     const dayOfMonth = now.getUTCDate();
     const daysInMonth = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() + 1, 0)).getUTCDate();
     const current = adSpend!.byMonth.get(nowIdx) ?? 0;
-    if (past.length) {
-      adsMonthly = past.reduce((s, v) => s + v, 0) / past.length;
-      lines.push({ category: META_ADS, payee: "Meta (spend reported by Meta Insights)", payments: past.length, total: cents(past.reduce((s, v) => s + v, 0)), cadenceDays: null, method: "ads", monthly: cents(adsMonthly), note: `average of the last ${past.length} complete month${past.length === 1 ? "" : "s"} Meta reported` });
-    } else if (current > 0 && dayOfMonth >= 3) {
+    const last = adSpend!.byMonth.get(nowIdx - 1) ?? 0;
+    if (current > 0 && dayOfMonth >= 7) {
       adsMonthly = current / dayOfMonth * daysInMonth;
-      lines.push({ category: META_ADS, payee: "Meta (spend reported by Meta Insights)", payments: 1, total: cents(current), cadenceDays: null, method: "ads", monthly: cents(adsMonthly), note: `this month to date, prorated to ${daysInMonth} days` });
+      lines.push({ category: META_ADS, payee: "Meta (spend reported by Meta Insights)", payments: 1, total: cents(current), cadenceDays: null, method: "ads", monthly: cents(adsMonthly), note: `${monthLabel(nowIdx)} to date ($${Math.round(current).toLocaleString("en-US")} in ${dayOfMonth} days) prorated to ${daysInMonth} days - the current budget, not a past average` });
+    } else if (last > 0) {
+      adsMonthly = last;
+      lines.push({ category: META_ADS, payee: "Meta (spend reported by Meta Insights)", payments: 1, total: cents(last), cadenceDays: null, method: "ads", monthly: cents(adsMonthly), note: `${monthLabel(nowIdx - 1)}, the last complete month (too early in ${monthLabel(nowIdx)} to prorate)` });
     }
   }
   if (cardMonthly > 0) {

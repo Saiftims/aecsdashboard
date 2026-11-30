@@ -161,9 +161,10 @@ function NormalizedBurnCard({ s }: { s: FinanceSummary }) {
         Anything without a cadence - a single payment, an irregular one, or
         many small charges days apart - is spread evenly over the 13 weeks: a
         quarterly tax paid once in the window counts a third per month rather
-        than all in the month it left. Meta ads are Meta&apos;s own figure,
-        averaged over the last complete months; the card they are billed to is
-        rated like any payee with that amount taken out, so the ads are counted
+        than all in the month it left. Meta ads are NOT averaged: the line is
+        this month&apos;s spend as Meta reports it, prorated to a full month,
+        so a budget change shows at once; the card they are billed to is rated
+        like any payee with that amount taken out, so the ads are counted
         once. The tiles above use these rates; the income statement below still
         shows each month as it actually fell.
       </Note>
