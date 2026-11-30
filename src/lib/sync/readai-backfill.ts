@@ -83,6 +83,9 @@ async function userinfo(accessToken: string): Promise<{ email: string | null; na
   return { email: typeof d.email === "string" ? d.email.toLowerCase() : null, name: typeof d.name === "string" ? d.name : null };
 }
 
+const CONNECTABLE_DOMAIN = "silentwitness.ai";
+export const isConnectableEmail = (email: string) => email.trim().toLowerCase().endsWith(`@${CONNECTABLE_DOMAIN}`);
+
 type Sb = ReturnType<typeof supabaseService>;
 interface Account {
   email: string; name: string | null; refresh_token: string; access_token: string | null; access_expires_at: string | null;
@@ -96,6 +99,9 @@ export async function connectAccount(code: string, verifier: string): Promise<{ 
   let who = identityFromIdToken(t.id_token);
   if (!who.email) who = await userinfo(t.access_token);
   if (!who.email) throw new Error("could not determine the Read.ai account email");
+  // The connect link gets passed around in chat; only our own people's
+  // Read.ai accounts may be attached with it.
+  if (!isConnectableEmail(who.email)) throw new Error(`Only ${CONNECTABLE_DOMAIN} Read.ai accounts can be connected - you are signed in to Read.ai as ${who.email}. Sign out of Read.ai, sign in with your work address and open the link again.`);
   const sb = supabaseService();
   await must("readai_accounts upsert", sb.from("readai_accounts").upsert({
     email: who.email, name: who.name, refresh_token: t.refresh_token, access_token: t.access_token,
@@ -180,7 +186,60 @@ export function meetingToPayload(m: ApiMeeting): ReadAiPayload {
 // ---------------------------------------------------------------------------
 export interface BackfillStats {
   email: string; listed: number; already: number; filtered: number; processed: number; synced: number; skipped: number; failed: number;
+  /** Ended, but Read.ai has no transcript for it yet: left for the next run. */
+  pending: number;
   fields_new: number; done: boolean; errors: string[];
+}
+
+const HOUR_MS = 3_600_000;
+/** A call read within this long of ending is LIVE: stored as `poll`, so it
+ * posts to Slack like a webhook delivery. Older ones are history. */
+export const LIVE_WINDOW_HOURS = 48;
+/** How long after a call ends Read.ai is given to produce its transcript
+ * before an empty report is taken to mean there never will be one. */
+export const REPORT_GRACE_HOURS = 3;
+
+export function importSource(endMs: number | null | undefined, now: number): "poll" | "backfill" {
+  return typeof endMs === "number" && now - endMs < LIVE_WINDOW_HOURS * HOUR_MS ? "poll" : "backfill";
+}
+
+/** True for a call that has ended but whose transcript Read.ai is still
+ * writing. Storing it as "no transcript" would be permanent - a stored
+ * meeting is never fetched again - so it is left alone until the next run. */
+export function reportPending(p: ReadAiPayload, endMs: number | null | undefined, now: number): boolean {
+  if (p.transcript?.speaker_blocks?.length) return false;
+  return typeof endMs === "number" && now - endMs < REPORT_GRACE_HOURS * HOUR_MS;
+}
+
+/** One listed meeting we have not stored yet: filter it, or fetch its
+ * transcript and run it through `processMeeting`. Shared by the history
+ * walk and the poll so both judge a meeting identically. */
+async function importOne(sb: Sb, a: Account, m: ApiMeeting, internal: Set<string>, s: BackfillStats, live: boolean): Promise<void> {
+  if (!m.end_time_ms) { s.filtered++; return; }  // still running
+  const now = Date.now();
+  const source = live ? importSource(m.end_time_ms, now) : "backfill";
+  const stub = meetingToPayload(m);
+  if (m.title && EXCLUDED_TITLE_RE.test(m.title)) { await storeSkipped(stub, `title filter: ${m.title}`, source); s.filtered++; return; }
+  if (internalOnly(stub.participants, internal)) { await storeSkipped(stub, "internal attendees only", source); s.filtered++; return; }
+  try {
+    const full = meetingToPayload(await getMeeting(await accessTokenFor(sb, a), m.id));
+    if (reportPending(full, m.end_time_ms, now)) { s.pending++; return; }
+    // Some reports hold no transcript at all (restricted access, failed
+    // recording). Nothing to read, so do not spend a model call.
+    if (!full.transcript?.speaker_blocks?.length && !full.summary) { await storeSkipped(full, "no transcript available in Read.ai", source); s.filtered++; return; }
+    await storeMeeting(full, source);
+    s.processed++;
+    const r = await processMeeting(m.id);
+    if (r.status === "synced") { s.synced++; s.fields_new += Number(r.fields_new ?? 0); } else s.skipped++;
+  } catch (e) {
+    s.processed++; s.failed++;
+    s.errors.push(`${m.id} ${m.title ?? ""}: ${e instanceof Error ? e.message : String(e)}`.slice(0, 300));
+  }
+}
+
+async function knownSessionIds(sb: Sb, ids: string[]): Promise<Set<string>> {
+  const { data } = await sb.from("readai_meetings").select("session_id").in("session_id", ids);
+  return new Set(((data ?? []) as { session_id: string }[]).map((k) => k.session_id));
 }
 
 /** Import one account's history. `max` caps meetings sent to the model
@@ -192,7 +251,7 @@ export async function backfillAccount(email: string, opts: { max?: number; deadl
   const deadline = opts.deadline ?? Date.now() + 240_000;
   const { data } = await must("readai_accounts read", sb.from("readai_accounts").select("*").eq("email", email).single());
   const a = data as Account;
-  const s: BackfillStats = { email, listed: 0, already: 0, filtered: 0, processed: 0, synced: 0, skipped: 0, failed: 0, fields_new: 0, done: a.backfill_done, errors: [] };
+  const s: BackfillStats = { email, listed: 0, already: 0, filtered: 0, processed: 0, synced: 0, skipped: 0, failed: 0, pending: 0, fields_new: 0, done: a.backfill_done, errors: [] };
   if (a.backfill_done) return s;
 
   const internal = await internalEmailSet();
@@ -204,32 +263,13 @@ export async function backfillAccount(email: string, opts: { max?: number; deadl
       if (!page.data.length) { s.done = true; break; }
       s.listed += page.data.length;
 
-      const ids = page.data.map((m) => m.id);
-      const { data: known } = await sb.from("readai_meetings").select("session_id").in("session_id", ids);
-      const knownIds = new Set(((known ?? []) as { session_id: string }[]).map((k) => k.session_id));
+      const knownIds = await knownSessionIds(sb, page.data.map((m) => m.id));
 
       let stoppedEarly = false;
       for (const m of page.data) {
         if (s.processed >= max || Date.now() >= deadline) { stoppedEarly = true; break; }
         if (knownIds.has(m.id)) { s.already++; continue; }
-        if (!m.end_time_ms) { s.filtered++; continue; }  // still running
-        const stub = meetingToPayload(m);
-        if (m.title && EXCLUDED_TITLE_RE.test(m.title)) { await storeSkipped(stub, `title filter: ${m.title}`); s.filtered++; continue; }
-        if (internalOnly(stub.participants, internal)) { await storeSkipped(stub, "internal attendees only"); s.filtered++; continue; }
-
-        try {
-          const full = meetingToPayload(await getMeeting(await accessTokenFor(sb, a), m.id));
-          // Some reports hold no transcript at all (restricted access, failed
-          // recording). Nothing to read, so do not spend a model call.
-          if (!full.transcript?.speaker_blocks?.length && !full.summary) { await storeSkipped(full, "no transcript available in Read.ai"); s.filtered++; continue; }
-          await storeMeeting(full, "backfill");
-          s.processed++;
-          const r = await processMeeting(m.id);
-          if (r.status === "synced") { s.synced++; s.fields_new += Number(r.fields_new ?? 0); } else s.skipped++;
-        } catch (e) {
-          s.processed++; s.failed++;
-          s.errors.push(`${m.id} ${m.title ?? ""}: ${e instanceof Error ? e.message : String(e)}`.slice(0, 300));
-        }
+        await importOne(sb, a, m, internal, s, false);
       }
 
       if (stoppedEarly) {
@@ -251,6 +291,77 @@ export async function backfillAccount(email: string, opts: { max?: number; deadl
     await sb.from("readai_accounts").update({ error: msg.slice(0, 500), last_backfill_at: new Date().toISOString() }).eq("email", email);
   }
   return s;
+}
+
+/** How many pages (ten meetings each, newest first) one poll reads at most. */
+const POLL_MAX_PAGES = 3;
+
+/** Read a connected account's NEWEST meetings and import the ones we have
+ * not seen. This is what makes the connect link the only thing a rep has to
+ * do (owner, 2026-11-30: "i want to send him a link to authenticate"):
+ * until then a rep's calls only arrived if they also added a webhook in
+ * Read.ai, or if a colleague with one was on the call - Alex's solo calls
+ * had been missed since 12 Nov for exactly that reason.
+ *
+ * Walks from the top and stops at the first page that held nothing new, so
+ * a quiet tick costs one list request. Only for accounts whose history walk
+ * has finished; that walk starts from the newest meeting itself. A call
+ * whose transcript is not ready is left for the next tick. */
+export async function pollAccount(email: string, opts: { max?: number; deadline?: number } = {}): Promise<BackfillStats & { newest: string | null }> {
+  const sb = supabaseService();
+  const max = opts.max ?? 3;
+  const deadline = opts.deadline ?? Date.now() + 60_000;
+  const { data } = await must("readai_accounts read", sb.from("readai_accounts").select("*").eq("email", email).single());
+  const a = data as Account;
+  const s = { email, listed: 0, already: 0, filtered: 0, processed: 0, synced: 0, skipped: 0, failed: 0, pending: 0, fields_new: 0, done: a.backfill_done, errors: [] as string[], newest: null as string | null };
+  if (!a.backfill_done) return s;
+
+  try {
+    const internal = await internalEmailSet();
+    let cursor: string | null = null;
+    let newestMs = 0;
+    for (let pageNo = 0; pageNo < POLL_MAX_PAGES; pageNo++) {
+      if (s.processed >= max || Date.now() >= deadline) break;
+      const page = await listMeetings(await accessTokenFor(sb, a), cursor);
+      if (!page.data.length) break;
+      s.listed += page.data.length;
+      for (const m of page.data) newestMs = Math.max(newestMs, m.start_time_ms ?? 0);
+      const knownIds = await knownSessionIds(sb, page.data.map((m) => m.id));
+      let fresh = 0;
+      let stoppedEarly = false;
+      for (const m of page.data) {
+        if (knownIds.has(m.id)) { s.already++; continue; }
+        if (s.processed >= max || Date.now() >= deadline) { stoppedEarly = true; break; }
+        fresh++;
+        await importOne(sb, a, m, internal, s, true);
+      }
+      if (stoppedEarly || !fresh || !page.has_more) break;
+      cursor = page.data[page.data.length - 1].id;
+    }
+    s.newest = newestMs ? new Date(newestMs).toISOString() : null;
+    await must("readai_accounts poll", sb.from("readai_accounts").update({ last_poll_at: new Date().toISOString(), error: null }).eq("email", email));
+  } catch (e) {
+    const msg = e instanceof Error ? e.message : String(e);
+    s.errors.push(msg.slice(0, 300));
+    await sb.from("readai_accounts").update({ error: msg.slice(0, 500) }).eq("email", email);
+  }
+  return s;
+}
+
+/** Cron: poll every connected account whose history has been walked. */
+export async function pollConnected(opts: { maxPerAccount?: number; deadline?: number } = {}): Promise<Record<string, unknown>> {
+  const sb = supabaseService();
+  const { data } = await must("readai_accounts connected", sb.from("readai_accounts").select("email").eq("backfill_done", true));
+  const accounts = ((data ?? []) as { email: string }[]).map((a) => a.email);
+  const out: Record<string, unknown> = { accounts: accounts.length };
+  for (const email of accounts) {
+    if (opts.deadline && Date.now() >= opts.deadline) { out[email] = "skipped: out of time"; continue; }
+    const r = await pollAccount(email, { max: opts.maxPerAccount ?? 3, deadline: opts.deadline });
+    // Keep the run's stats small: only what moved, plus the newest meeting
+    // listed (which is how to tell the listing really is newest-first).
+    out[email] = { listed: r.listed, already: r.already, filtered: r.filtered, pending: r.pending, synced: r.synced, skipped: r.skipped, failed: r.failed, newest: r.newest, ...(r.errors.length ? { errors: r.errors } : {}) };
+  }
+  return out;
 }
 
 /** Cron: advance every connected account that still has history to walk. */

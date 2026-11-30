@@ -32,7 +32,7 @@ export async function GET(req: NextRequest) {
       }
     });
     const res = page("Read.ai connected",
-      `Connected <b>${who.email}</b>. Past customer calls are now being imported into HubSpot; the rest continue every 10 minutes. You can close this tab.`);
+      `Connected <b>${who.email}</b>. Your past customer calls are now being imported into HubSpot, and new calls will be picked up automatically within about 10 minutes of the Read.ai report being ready. Nothing else to set up - you can close this tab.`);
     res.cookies.set(OAUTH_COOKIE, "", { path: "/api/readai", maxAge: 0 });
     return res;
   } catch (e) {

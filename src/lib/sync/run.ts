@@ -15,7 +15,7 @@ import { syncQuo } from "@/lib/sync/quo";
 import { syncStripe } from "@/lib/sync/stripe";
 import { syncMetaLeads, syncMetaSpend } from "@/lib/sync/meta";
 import { syncReadAi } from "@/lib/sync/readai";
-import { backfillPending } from "@/lib/sync/readai-backfill";
+import { backfillPending, pollConnected } from "@/lib/sync/readai-backfill";
 
 export type SyncKind =
   | "hubspot_incremental" | "hubspot_full" | "calendly" | "cases" | "rollup"
@@ -183,11 +183,15 @@ async function runKind(sb: Sb, kind: SyncKind): Promise<Record<string, unknown>>
   if (kind === "cases") return syncCases();
   if (kind === "rollup") return computeRollups();
   if (kind === "readai") {
-    // Retry what the webhook could not, then spend what is left of the
-    // function's time on the history import for connected accounts.
+    // Retry what the webhook could not, read the newest calls of every
+    // connected account (a rep who only opened the connect link has no
+    // webhook, so this is how their calls arrive), then spend what is left
+    // of the function's time on the history import.
+    const t0 = Date.now();
     const retry = await syncReadAi();
-    const backfill = await backfillPending({ maxPerAccount: 4, deadline: Date.now() + 200_000 });
-    return { ...retry, backfill };
+    const poll = await pollConnected({ maxPerAccount: 3, deadline: Math.min(Date.now() + 80_000, t0 + 150_000) });
+    const backfill = await backfillPending({ maxPerAccount: 4, deadline: Math.min(Date.now() + 200_000, t0 + 220_000) });
+    return { ...retry, poll, backfill };
   }
   throw new Error(`unknown sync kind ${kind satisfies never}`);
 }

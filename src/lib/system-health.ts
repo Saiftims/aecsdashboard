@@ -290,6 +290,17 @@ export async function systemHealth(): Promise<SystemHealth> {
     "Check the latest `rollup` run's caseNotes stats and that HUBSPOT_APPLY is true; the next run retries any case without a note id.",
     noteMissing.map((c) => ({ id: c.sw_id ?? c.case_id, label: c.case_name ?? c.case_id, detail: `${c.submitted_date?.slice(0, 10)} · firm ${c.company_hubspot_id}`, href: `/firms/${c.company_hubspot_id}` })), 1, 5);
 
+  // A rep's Read.ai account is read every 10 minutes through the refresh
+  // token stored when they opened the connect link. If that token is revoked
+  // or expires (about six months unused) the poll fails and that rep's calls
+  // simply stop arriving - the feed above stays green because the cron ran.
+  const { data: readaiAccounts } = await sb.from("readai_accounts").select("email, error, last_poll_at, backfill_done, connected_at");
+  const unread = ((readaiAccounts ?? []) as { email: string; error: string | null; last_poll_at: string | null; backfill_done: boolean; connected_at: string }[])
+    .filter((a) => a.backfill_done && now - Date.parse(a.last_poll_at ?? a.connected_at) > 2 * HOUR);
+  mk("readai_account_unread", "Read.ai accounts no longer being read", "Each connected rep's new calls are pulled from Read.ai every 10 minutes; these accounts have not been read successfully for over two hours, so their calls are not reaching HubSpot (a colleague's webhook still covers calls they were both on).",
+    "Have the rep open the Read.ai connect link again (/api/readai/connect?key=READAI_CONNECT_KEY) - reconnecting stores a new token and re-reads anything missed.",
+    unread.map((a) => ({ id: a.email, label: a.email, detail: `last read ${a.last_poll_at?.slice(0, 16) ?? "never"}${a.error ? ` · ${a.error.slice(0, 120)}` : ""}` })), 1, 1);
+
   // Firms with a case or signup but no domain - their next case will drop.
   const noDomain = companies.filter((c) => !c.domain && (c.first_case_at || c.signed_up_at));
   mk("firm_no_domain", "Customer firms with no domain", "The account-id fallback is the email domain, so these firms' cases cannot be matched and silently drop.",

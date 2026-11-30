@@ -50,6 +50,11 @@ export const env = {
   /** Shared token carried in the webhook URL (`?token=`). Lets the endpoint
    * be locked down before Read.ai's signing key is in place. */
   readaiWebhookToken: () => clean("READAI_WEBHOOK_TOKEN"),
+  /** Key carried by the link a rep opens to connect their Read.ai account
+   * (`/api/readai/connect?key=`). Separate from the webhook token so a
+   * connect link can be handed out, or rotated, without touching the
+   * webhooks; it only lets a silentwitness.ai Read.ai user attach themselves. */
+  readaiConnectKey: () => clean("READAI_CONNECT_KEY"),
   /** OAuth client for the Read.ai REST API (history import). Registered once
    * with dynamic client registration; the redirect URI must match exactly. */
   readaiClientId: () => clean("READAI_CLIENT_ID"),

@@ -4,15 +4,20 @@ import { env } from "@/lib/env";
 import { OAUTH_COOKIE, authorizeUrl, pkcePair } from "@/lib/sync/readai-backfill";
 import { tokensMatch } from "@/lib/sync/readai";
 
-/** Start connecting a Read.ai account for the history import.
+/** Start connecting a Read.ai account: its past calls are imported and its
+ * new ones are read every 10 minutes from then on, so this one link is all
+ * a rep has to do.
  *
- * Share `/api/readai/connect?key=<READAI_WEBHOOK_TOKEN>` with a rep; they
- * sign in to Read.ai, allow access, and land on the callback which stores
- * their refresh token. The key stops strangers from attaching accounts;
- * the state cookie binds the callback to this browser. */
+ * Share `/api/readai/connect?key=<READAI_CONNECT_KEY>` with a rep (the
+ * webhook token is accepted too, for the links handed out before the
+ * connect key existed); they sign in to Read.ai, allow access, and land on
+ * the callback which stores their refresh token. The key stops strangers
+ * from attaching accounts; the state cookie binds the callback to this
+ * browser. */
 export async function GET(req: NextRequest) {
-  const key = env.readaiWebhookToken();
-  if (!key || !tokensMatch(req.nextUrl.searchParams.get("key"), key)) {
+  const given = req.nextUrl.searchParams.get("key");
+  const keys = [env.readaiConnectKey(), env.readaiWebhookToken()].filter(Boolean);
+  if (!keys.some((k) => tokensMatch(given, k))) {
     return NextResponse.json({ error: "unauthorized" }, { status: 401 });
   }
   if (!env.readaiClientId() || !env.readaiClientSecret()) {

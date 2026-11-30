@@ -138,6 +138,29 @@ describe("history import", async () => {
     expect(newer.fresh).toEqual(["sw_total_caseload"]);
   });
 
+  it("treats a call read within 48 hours of ending as live, and waits for a transcript still being written", async () => {
+    const { importSource, isConnectableEmail, reportPending } = await import("@/lib/sync/readai-backfill");
+    const now = Date.parse("2026-11-30T18:00:00Z");
+    const h = 3_600_000;
+    expect(importSource(now - 1 * h, now)).toBe("poll");
+    expect(importSource(now - 47 * h, now)).toBe("poll");
+    expect(importSource(now - 49 * h, now)).toBe("backfill");
+    expect(importSource(null, now)).toBe("backfill");
+    const empty = { session_id: "x", transcript: { speaker_blocks: [] } };
+    const spoken = { session_id: "x", transcript: { speaker_blocks: [{ speaker: { name: "Jane" }, words: "We use Filevine." }] } };
+    // Ended ten minutes ago with no transcript: Read.ai is still writing it.
+    expect(reportPending(empty, now - h / 6, now)).toBe(true);
+    // A summary without the transcript is not enough to read a call from yet.
+    expect(reportPending({ ...empty, summary: "They talked." }, now - h / 6, now)).toBe(true);
+    // Four hours on there never will be one; a transcript is never pending.
+    expect(reportPending(empty, now - 4 * h, now)).toBe(false);
+    expect(reportPending(spoken, now - h / 6, now)).toBe(false);
+    // Only our own people can attach a Read.ai account with the link.
+    expect(isConnectableEmail("Alex@SilentWitness.ai")).toBe(true);
+    expect(isConnectableEmail("alex@gmail.com")).toBe(false);
+    expect(isConnectableEmail("x@notsilentwitness.ai")).toBe(false);
+  });
+
   it("reads the account email out of the id_token and builds a valid PKCE pair", () => {
     const payload = Buffer.from(JSON.stringify({ email: "Chris@SilentWitness.ai", name: "Chris" })).toString("base64url");
     expect(identityFromIdToken(`h.${payload}.s`)).toEqual({ email: "chris@silentwitness.ai", name: "Chris" });

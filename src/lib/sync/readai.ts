@@ -737,9 +737,15 @@ async function slackLine(text: string) {
     .catch((e) => console.error("readai slack:", e instanceof Error ? e.message : e));
 }
 
+/** Where a meeting came from: pushed by a Read.ai webhook, read while
+ * walking a connected account's history, or read by the 10-minute poll of
+ * connected accounts shortly after the call (treated as live, like a
+ * webhook: it posts to Slack; a history import does not). */
+export type MeetingSource = "webhook" | "backfill" | "poll";
+
 /** Store a webhook delivery. Returns whether it is new work (false for a
  * replay of a request_id already processed). */
-export async function storeMeeting(p: ReadAiPayload, source: "webhook" | "backfill" = "webhook"): Promise<{ fresh: boolean }> {
+export async function storeMeeting(p: ReadAiPayload, source: MeetingSource = "webhook"): Promise<{ fresh: boolean }> {
   const sb = supabaseService();
   const { data: existing } = await sb.from("readai_meetings").select("request_id,status").eq("session_id", p.session_id).maybeSingle();
   if (existing && existing.request_id && existing.request_id === p.request_id && existing.status !== "error") return { fresh: false };
@@ -754,7 +760,7 @@ export async function storeMeeting(p: ReadAiPayload, source: "webhook" | "backfi
 
 /** Record a meeting we decided not to process (title filter, internal-only
  * attendee list) so the history import never fetches or re-judges it. */
-export async function storeSkipped(p: ReadAiPayload, reason: string, source: "webhook" | "backfill" = "backfill"): Promise<void> {
+export async function storeSkipped(p: ReadAiPayload, reason: string, source: MeetingSource = "backfill"): Promise<void> {
   const sb = supabaseService();
   await must("readai_meetings skip", sb.from("readai_meetings").upsert({
     session_id: p.session_id, request_id: p.request_id ?? null, title: p.title ?? null,
