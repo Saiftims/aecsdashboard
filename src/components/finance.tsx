@@ -124,7 +124,7 @@ function IncomeStatement({ s }: { s: FinanceSummary }) {
         months={s.months}
         categories={s.categories}
         headers={monthColumns(s.months)}
-        fixedRows={{ above, below, belowClass: (i) => (i < 2 ? BOLD : MUTED) }}
+        fixedRows={{ above, below, belowClasses: [BOLD, BOLD, MUTED] }}
       />
       <Note>
         Revenue is every Stripe charge in the month, gross: refunds are not

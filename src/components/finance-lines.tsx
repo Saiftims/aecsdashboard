@@ -31,8 +31,10 @@ export function IncomeStatementLines({ months, categories, headers, fixedRows }:
   months: FinanceMonth[];
   categories: string[];
   headers: Column[];
-  /** [revenue row, ...] rendered above the lines and [totals...] below. */
-  fixedRows: { above: ReactNode[][]; below: ReactNode[][]; belowClass: (i: number) => string | undefined };
+  /** [revenue row, ...] rendered above the lines and [totals...] below, with
+   * a class per "below" row. Plain data only: this is a client component and
+   * a function prop from the server component crashes the page. */
+  fixedRows: { above: ReactNode[][]; below: ReactNode[][]; belowClasses: (string | undefined)[] };
 }) {
   const [sel, setSel] = useState<{ category: string; index: number } | null>(null);
 
@@ -67,7 +69,7 @@ export function IncomeStatementLines({ months, categories, headers, fixedRows }:
       <Table
         headers={headers}
         rows={rows}
-        rowClassName={(i) => (i < nAbove ? "font-semibold" : i >= nAbove + nLines ? fixedRows.belowClass(i - nAbove - nLines) : undefined)}
+        rowClassName={(i) => (i < nAbove ? "font-semibold" : i >= nAbove + nLines ? fixedRows.belowClasses[i - nAbove - nLines] : undefined)}
       />
       {sel && month ? <LineDetail category={sel.category} month={month} prev={prev} onClose={() => setSel(null)} /> : null}
     </>
