@@ -2,11 +2,11 @@
  * then an income statement and a cash statement by month. All figures come
  * from lib/finance.ts; this file only lays them out. */
 import {
-  Callout, Card, CardHeader, Cell, Note, Section, Stat, StatGrid, Table, type Column,
+  Callout, Card, CardHeader, Note, Section, Stat, StatGrid, Table, type Column,
 } from "@/components/ui";
 import { IncomeStatementLines } from "@/components/finance-lines";
 import {
-  META_ADS, type FinanceMonth, type FinanceResult, type FinanceSummary, type NormalizedLine,
+  META_ADS, type FinanceMonth, type FinanceResult, type FinanceSummary,
 } from "@/lib/finance";
 
 const usd = (n: number) => `$${Math.round(n).toLocaleString("en-US")}`;
@@ -103,8 +103,9 @@ function Tiles({ s }: { s: FinanceSummary }) {
   );
 }
 
+/** Normalized mode shows no working (owner, 2026-11-30: "just remove the
+ * how burn is normalized table"); the tiles' sub-text names the basis. */
 function BurnBasisNote({ s }: { s: FinanceSummary }) {
-  if (s.burnMode === "normalized") return <NormalizedBurnCard s={s} />;
   if (s.burnMode !== "snapshot") return null;
   const m = s.burnBasis[0];
   return (
@@ -114,64 +115,6 @@ function BurnBasisNote({ s }: { s: FinanceSummary }) {
         ? `, as it stands today - ${m} is still running and nothing is prorated, so runway will shorten as the month's remaining bills land`
         : ""}. Switch the burn method in Settings to normalize it instead.
     </Note>
-  );
-}
-
-const METHOD_LABEL: Record<NormalizedLine["method"], string> = {
-  weekly: "weekly", biweekly: "every 2 weeks", monthly: "monthly", spread: "spread over 13 wks",
-  actual: "month's actual", ads: "Meta reported", card_other: "card less ads", excluded: "excluded",
-};
-
-/** How the normalized rate was built, payee by payee, so the headline can
- * be audited from the page. */
-function NormalizedBurnCard({ s }: { s: FinanceSummary }) {
-  const n = s.normalized;
-  if (!n) return null;
-  const from = new Date(n.from).toLocaleDateString("en-US", { month: "short", day: "numeric", timeZone: "UTC" });
-  const to = new Date(n.to).toLocaleDateString("en-US", { month: "short", day: "numeric", timeZone: "UTC" });
-  const rows: React.ReactNode[][] = n.lines.map((l) => [
-    <Cell key="p" sub={l.category}>{l.payee}</Cell>,
-    l.payments ? String(l.payments) : "-",
-    amt(l.total),
-    <Cell key="m" sub={l.note}>{METHOD_LABEL[l.method]}</Cell>,
-    amt(l.monthly),
-  ]);
-  rows.push(["Gross burn / month", "", "", "", amt(n.gross)]);
-  if (n.revenue !== null) {
-    rows.push([<Cell key="r" sub={n.revenueNote}>Less: revenue run rate (Stripe, gross)</Cell>, "", "", "", amt(-n.revenue)]);
-    rows.push(["Net burn / month", "", "", "", amt(n.net)]);
-  }
-  const fixed = n.revenue !== null ? 3 : 1;
-  return (
-    <Card>
-      <CardHeader
-        title="How burn is normalized"
-        description={`Payroll and taxes rated at their own cadence over ${from} to ${to} (13 weeks); everything else at the month's actual`}
-      />
-      <Table
-        headers={["Payee", { label: "Payments", align: "right" }, { label: "Paid", align: "right" }, "Rated as", { label: "Per month", align: "right" }]}
-        rows={rows}
-        dense
-        rowClassName={(i) => (i >= rows.length - fixed && i !== rows.length - 2 ? BOLD : i === rows.length - 2 ? MUTED : n.lines[i]?.method === "excluded" ? MUTED : undefined)}
-      />
-      <Note>
-        Only payroll and taxes are normalized. A payroll or tax payee paid
-        weekly, fortnightly or monthly counts its average payment times 52/12,
-        26/12 or 1 a month, so a calendar month that caught three payroll
-        debits instead of two reads the same as one that caught two; one
-        without a cadence - a quarterly remittance - is spread evenly over the
-        13 weeks rather than booked to the month it left. Everything else is
-        the month&apos;s actual: Meta is this month&apos;s spend as Meta
-        reports it, prorated to a full month, so a budget change shows at
-        once; contractors, software and the card are what the month was
-        actually charged (this month from the 24th, else the last complete
-        month), with Meta&apos;s figure taken out of the card so the ads count
-        once. Payees marked excluded are no longer being paid and are left out
-        going forward (Settings &gt; Finance). The tiles above use these
-        rates; the income statement below still shows each month as it
-        actually fell.
-      </Note>
-    </Card>
   );
 }
 
