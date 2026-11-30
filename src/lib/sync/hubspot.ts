@@ -55,7 +55,7 @@ const DEAL_PROPS = [
   "createdate", "closedate", "hs_lastmodifieddate",
   "sw_lead_source", "sw_meta_campaign", "sw_meta_adset", "sw_meta_ad",
   "sw_first_response_hours", "sw_qualification_status",
-  "sw_demo_date", "sw_demo_completed", "sw_demo_booked_by", "sw_demo_booked_at",
+  "sw_demo_date", "sw_demo_completed", "sw_demo_outcome", "sw_demo_booked_by", "sw_demo_booked_at",
   "sw_estimated_monthly_case_volume",
   "sw_case_volume_tier",
   "sw_first_case_identified", "sw_first_case_target_date", "sw_first_case_committed",

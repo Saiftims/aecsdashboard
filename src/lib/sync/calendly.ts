@@ -1,10 +1,18 @@
-/** Slim Calendly sync: stamps the real demo date (source of truth) onto deals.
+/** Slim Calendly sync: stamps the real demo date (source of truth) onto deals,
+ * and whether the demo happened.
  *
  * Looks at active events from the last 60 days + all upcoming, aggregates per
- * invitee email (earliest upcoming booking wins; else most recent attended),
- * maps email -> cached contact -> deal, and updates sw_demo_date /
- * sw_demo_completed in HubSpot when they changed. Stage moves remain with the
- * Python reconcile agent - this only keeps demo DATES fresh.
+ * invitee email (earliest upcoming booking wins; else the most recent slot),
+ * maps email -> cached contact -> deal, and updates sw_demo_date in HubSpot
+ * when it changed. Stages are never moved here - the pipeline is the CSM's.
+ *
+ * A PASSED SLOT IS NOT A DEMO. `sw_demo_completed` and `sw_demo_outcome`
+ * (attended / no_show) are written on evidence only - a Read.ai recording
+ * with the firm on it, a rep's mark, the CSM's stage move - and a slot with
+ * none of that a day later is flagged a no-show. The rule and its history are
+ * in `lib/demo-outcome.ts`; this file only gathers the facts for it. This is
+ * the ONLY writer of those two properties: the Python agent stopped stamping
+ * completion on 2026-11-30 because it cannot see Read.ai.
  *
  * It also REMOVES hiring interviews. Saif's Calendly is the interview
  * calendar for job candidates, and HubSpot's own Calendly integration turns
@@ -24,7 +32,8 @@
  * who is ALSO a worked lead - a company on the contact, or a deal past Demo
  * Scheduled - is left alone and reported for a human to look at.
  */
-import { hsDelete, hsUpdateProperties } from "@/lib/hubspot/client";
+import { judgeDemo, meetingOutcomeOf, planOutcomeWrite, type PastSlot, type Verdict } from "@/lib/demo-outcome";
+import { hsClearProperties, hsDelete, hsUpdateProperties } from "@/lib/hubspot/client";
 import { SALES_STAGES } from "@/lib/hubspot/stages";
 import { must, selectAll, supabaseService } from "@/lib/supabase/server";
 
@@ -61,9 +70,36 @@ const PURGEABLE_STAGES = new Set<string>([
   SALES_STAGES.connected, SALES_STAGES.qualified, SALES_STAGES.demoScheduled,
 ]);
 
+/** A deal at one of these had its demo, whatever Calendly or Read.ai saw. */
+const RAN_STAGES = new Set<string>([
+  SALES_STAGES.demoCompleted, SALES_STAGES.firstCaseIdentified,
+  SALES_STAGES.firstCaseCommitted, SALES_STAGES.closedWon,
+]);
+
+/** A recorded call counts for a slot if it started between this long before
+ * the slot and this long after it ended - demos start early, run over, and
+ * get moved to another link or to later the same day. */
+const RECORDING_BEFORE_MS = 2 * 3600 * 1000;
+const RECORDING_AFTER_MS = 24 * 3600 * 1000;
+/** A recording matched only by the invitee's NAME in its title has to start
+ * this close to the slot - "David" a day later is somebody else. */
+const NAME_MATCH_MS = 3600 * 1000;
+/** A HubSpot meeting belongs to a slot when it starts within this of it. */
+const MEETING_WINDOW_MS = 3 * 3600 * 1000;
+
+/** One booked slot whose start has passed, as Calendly reports it. */
+export interface BookedSlot {
+  start: Date;
+  end: Date;
+  markedNoShow: boolean;
+  /** Seat emails of the hosts, lowercase. */
+  hosts: string[];
+}
+
 interface CalendlyEvent {
   uri: string;
   start_time: string;
+  end_time?: string;
   status: string;
   event_type?: string;
   event_memberships?: { user?: string; user_email?: string; user_name?: string }[];
@@ -89,7 +125,114 @@ async function calGet<T>(path: string, params: Record<string, string>): Promise<
   throw new Error(`Calendly ${url.pathname} -> repeated 429`);
 }
 
-export async function syncCalendly() {
+/** Everything outside Calendly that says whether a booked demo happened. */
+export interface DemoEvidence {
+  /** Read.ai calls the reader judged a real sales/CS call and wrote to HubSpot. */
+  recordings: { at: number; title: string | null; dealId: string | null; contactIds: string[]; emails: string[] }[];
+  /** HubSpot meetings a rep marked Completed or No show. */
+  meetings: { at: number; contactId: string | null; dealId: string | null; outcome: "completed" | "no_show" }[];
+  /** Emails with Read.ai connected: their slots are expected to be recorded. */
+  recorders: Set<string>;
+}
+
+async function pagedRows<T>(label: string, page: (from: number, to: number) => PromiseLike<{ data: unknown; error: { message: string; details?: string | null } | null }>): Promise<T[]> {
+  const PAGE = 1000;
+  const out: T[] = [];
+  for (let from = 0; ; from += PAGE) {
+    const { data } = await must(label, page(from, from + PAGE - 1));
+    const rows = (data ?? []) as T[];
+    out.push(...rows);
+    if (rows.length < PAGE) return out;
+  }
+}
+
+export async function loadDemoEvidence(sinceIso: string): Promise<DemoEvidence> {
+  const sb = supabaseService();
+  // A recording counts for a slot up to RECORDING_BEFORE_MS ahead of it.
+  const recSince = new Date(Date.parse(sinceIso) - RECORDING_BEFORE_MS).toISOString();
+  const [recs, meets, accounts] = await Promise.all([
+    // `synced` only: a `skipped` row is an empty room, an internal debrief or
+    // a call with nothing said, which is exactly what a no-show leaves behind.
+    // Read.ai lists everyone INVITED as a participant, so the invitee's email
+    // on a row proves nothing by itself - the reader's verdict does.
+    pagedRows<{ title: string | null; started_at: string; hubspot_deal_id: string | null; hubspot_contact_ids: string[] | null; participants: { email?: string | null }[] | null }>(
+      "readai recordings read",
+      (from, to) => sb.from("readai_meetings")
+        .select("title, started_at, hubspot_deal_id, hubspot_contact_ids, participants")
+        .eq("status", "synced").gte("started_at", recSince)
+        .order("session_id", { ascending: true }).range(from, to)),
+    pagedRows<{ occurred_at: string; contact_hubspot_id: string | null; deal_hubspot_id: string | null; outcome: string | null }>(
+      "meeting outcomes read",
+      (from, to) => sb.from("activities")
+        .select("occurred_at, contact_hubspot_id, deal_hubspot_id, outcome")
+        .eq("kind", "meeting").in("outcome", ["COMPLETED", "NO_SHOW"]).gte("occurred_at", recSince)
+        .order("hubspot_id", { ascending: true }).range(from, to)),
+    must("readai accounts read", sb.from("readai_accounts").select("email")),
+  ]);
+  return {
+    recordings: recs.map((r) => ({
+      at: Date.parse(r.started_at), title: r.title, dealId: r.hubspot_deal_id,
+      contactIds: r.hubspot_contact_ids ?? [],
+      emails: (r.participants ?? []).map((p) => (p.email ?? "").trim().toLowerCase()).filter(Boolean),
+    })),
+    meetings: meets.flatMap((m) => {
+      const outcome = meetingOutcomeOf(m.outcome);
+      return outcome && (m.contact_hubspot_id || m.deal_hubspot_id)
+        ? [{ at: Date.parse(m.occurred_at), contactId: m.contact_hubspot_id, dealId: m.deal_hubspot_id, outcome }]
+        : [];
+    }),
+    recorders: new Set(((accounts.data ?? []) as { email: string }[]).map((a) => a.email.trim().toLowerCase())),
+  };
+}
+
+/** A booked slot plus what the evidence says about it, for one invitee. */
+export function slotFacts(
+  ev: DemoEvidence, slot: BookedSlot,
+  who: { email: string; name: string; contactId: string; dealIds: string[] },
+): PastSlot {
+  const from = slot.start.getTime() - RECORDING_BEFORE_MS;
+  const to = slot.end.getTime() + RECORDING_AFTER_MS;
+  // Someone who books on one address and is known to HubSpot on another has
+  // two contacts and two deals, and the reader files the call on the other
+  // pair (Chuck McMillan, 11 Nov 2026: booked as a bare "Chuck McMillan" deal,
+  // recorded under Quantum Alliance). The calendar title - "<invitee> and
+  // <host>" - still names him, so a call carrying the invitee's name that
+  // started within the hour either side of the slot is this demo.
+  const name = normName(who.name);
+  const titled = (r: DemoEvidence["recordings"][number]) => name.length >= 4 &&
+    Math.abs(r.at - slot.start.getTime()) <= NAME_MATCH_MS && ` ${normName(r.title)} `.includes(` ${name} `);
+  const recorded = ev.recordings.some((r) => r.at >= from && r.at <= to &&
+    ((r.dealId !== null && who.dealIds.includes(r.dealId)) || r.contactIds.includes(who.contactId) ||
+      r.emails.includes(who.email) || titled(r)));
+  const marks = ev.meetings.filter((m) => Math.abs(m.at - slot.start.getTime()) <= MEETING_WINDOW_MS &&
+    (m.contactId === who.contactId || (m.dealId !== null && who.dealIds.includes(m.dealId))));
+  // A rep who marked one meeting Completed and left the Calendly twin blank,
+  // or marked both differently, meant the demo ran.
+  const meetingOutcome = marks.some((m) => m.outcome === "completed") ? "completed"
+    : marks.some((m) => m.outcome === "no_show") ? "no_show" : null;
+  return {
+    start: slot.start, end: slot.end, markedNoShow: slot.markedNoShow,
+    recorded, meetingOutcome,
+    recordingExpected: slot.hosts.some((h) => ev.recorders.has(h)),
+  };
+}
+
+/** One invitee's booking as the sync judged it (returned in full by a dry run). */
+export interface DemoJudgement {
+  email: string;
+  dealId: string;
+  dealName: string | null;
+  stage: string | null;
+  slots: BookedSlot[];
+  nextUpcoming: Date | null;
+  verdict: Verdict;
+  curCompleted: boolean;
+  curOutcome: string;
+}
+
+/** `dryRun` judges every booking and returns the list without writing to
+ * HubSpot or the cache and without purging interviews - for a review script. */
+export async function syncCalendly(opts: { dryRun?: boolean } = {}) {
   const org = (process.env.CALENDLY_ORG ?? "").trim();
   if (!org) throw new Error("CALENDLY_ORG not configured");
   const sb = supabaseService();
@@ -138,12 +281,13 @@ export async function syncCalendly() {
   }
 
   // 2. invitees per event -> per-email aggregation
-  const people = new Map<string, { nextUpcoming: Date | null; lastAttended: Date | null }>();
+  const people = new Map<string, { name: string; nextUpcoming: Date | null; lastPast: Date | null; slots: BookedSlot[] }>();
   // Interview invitees: email -> name as booked (HubSpot's integration names
   // a contact-less deal after the invitee, so the name is the only key then).
   const interviewees = new Map<string, string>();
   for (const ev of events) {
     const start = new Date(ev.start_time);
+    const hosts = (ev.event_memberships ?? []).map((m) => (m.user_email ?? "").trim().toLowerCase()).filter(Boolean);
     const isInterview = isInterviewEvent(ev);
     // A cancelled event only matters for the interview purge.
     if (!isInterview && ev.status !== "active") continue;
@@ -157,11 +301,16 @@ export async function syncCalendly() {
         interviewees.set(email, (inv.name ?? "").trim());
         continue;
       }
-      const p = people.get(email) ?? { nextUpcoming: null, lastAttended: null };
+      const p = people.get(email) ?? { name: (inv.name ?? "").trim(), nextUpcoming: null, lastPast: null, slots: [] };
       if (start > now) {
         if (!p.nextUpcoming || start < p.nextUpcoming) p.nextUpcoming = start;
-      } else if (inv.no_show === null || inv.no_show === undefined) {
-        if (!p.lastAttended || start > p.lastAttended) p.lastAttended = start;
+      } else {
+        // The slot has passed. That dates the demo; it does not prove one ran.
+        if (!p.lastPast || start > p.lastPast) p.lastPast = start;
+        p.slots.push({
+          start, end: ev.end_time ? new Date(ev.end_time) : new Date(start.getTime() + 30 * 60 * 1000),
+          markedNoShow: !(inv.no_show === null || inv.no_show === undefined), hosts,
+        });
       }
       people.set(email, p);
     }
@@ -186,9 +335,11 @@ export async function syncCalendly() {
       [...(dealsByContact.get(d.primary_contact_id) ?? []), d]);
   }
 
-  let updated = 0;
+  const evidence = await loadDemoEvidence(minStart);
+  const judgements: DemoJudgement[] = [];
+  let updated = 0, attended = 0, noShows = 0, rebooked = 0;
   for (const [email, p] of people) {
-    const demoDt = p.nextUpcoming ?? p.lastAttended;
+    const demoDt = p.nextUpcoming ?? p.lastPast;
     if (!demoDt) continue;
     const contactId = contactByEmail.get(email);
     if (!contactId) continue;
@@ -196,21 +347,44 @@ export async function syncCalendly() {
     if (!candidates.length) continue;
     const deal = candidates[0];
     const desired = demoDt.toISOString().slice(0, 10);
-    const completed = p.lastAttended && !p.nextUpcoming ? "true" : null;
     const curDate = ((deal.properties?.sw_demo_date as string) ?? "").slice(0, 10);
-    const curDone = (deal.properties?.sw_demo_completed as string) ?? "";
+    const curCompleted = String(deal.properties?.sw_demo_completed ?? "") === "true";
+    const curOutcome = String(deal.properties?.sw_demo_outcome ?? "");
+    const who = { email, name: p.name, contactId, dealIds: candidates.map((d) => d.hubspot_id) };
+    const slots = p.slots.map((s) => slotFacts(evidence, s, who));
+    const verdict = judgeDemo({
+      now, slots,
+      // Any of the person's deals: a second deal at Closed Won is still them.
+      stageRan: candidates.some((d) => RAN_STAGES.has(d.stage ?? "")),
+      markedAttended: curOutcome === "attended",
+    });
+    const plan = planOutcomeWrite({ verdict: verdict.outcome, hasUpcoming: !!p.nextUpcoming, curCompleted, curOutcome });
+    judgements.push({
+      email, dealId: deal.hubspot_id, dealName: deal.name, stage: deal.stage,
+      slots: p.slots, nextUpcoming: p.nextUpcoming, verdict, curCompleted, curOutcome,
+    });
+    if (opts.dryRun) continue;
+
     const upd: Record<string, string> = {};
     if (curDate !== desired) upd.sw_demo_date = desired;
-    if (completed === "true" && curDone !== "true") upd.sw_demo_completed = "true";
-    if (!Object.keys(upd).length) continue;
-    const res = await hsUpdateProperties("deals", deal.hubspot_id, upd);
-    if (res.ok) {
+    if (plan.sw_demo_completed) upd.sw_demo_completed = "true";
+    if (plan.sw_demo_outcome) upd.sw_demo_outcome = plan.sw_demo_outcome;
+    const clear = plan.sw_demo_outcome === "" ? ["sw_demo_outcome"] : [];
+    if (!Object.keys(upd).length && !clear.length) continue;
+    const res = Object.keys(upd).length ? await hsUpdateProperties("deals", deal.hubspot_id, upd) : { ok: true };
+    const cleared = res.ok && clear.length ? await hsClearProperties("deals", deal.hubspot_id, clear) : res;
+    if (res.ok && cleared.ok) {
       updated += 1;
+      if (plan.sw_demo_outcome === "attended") attended += 1;
+      if (plan.sw_demo_outcome === "no_show") noShows += 1;
+      if (clear.length) rebooked += 1;
       await must(`deals demo-date update ${deal.hubspot_id}`, sb.from("deals").update({
-        properties: { ...(deal.properties ?? {}), ...upd },
+        properties: { ...(deal.properties ?? {}), ...upd, ...Object.fromEntries(clear.map((k) => [k, ""])) },
       }).eq("hubspot_id", deal.hubspot_id));
     }
   }
+  if (opts.dryRun) return { events: events.length, invitees: people.size, judgements };
+
   // 4. hand-moved demos: a deal the CSM put in Demo Completed with no attended
   // Calendly event behind it still ran a demo - ad-hoc Zoom, phone - and the
   // stage move is the only record of it (owner-confirmed 2026-08-28). Stamp it
@@ -225,7 +399,7 @@ export async function syncCalendly() {
     if (String(props.sw_demo_completed ?? "") === "true") continue;
     const entered = props.hs_v2_date_entered_current_stage;
     if (typeof entered !== "string" || !entered) continue;
-    const upd: Record<string, string> = { sw_demo_completed: "true" };
+    const upd: Record<string, string> = { sw_demo_completed: "true", sw_demo_outcome: "attended" };
     if (!props.sw_demo_date) upd.sw_demo_date = entered.slice(0, 10);
     const res = await hsUpdateProperties("deals", d.hubspot_id, upd);
     if (res.ok) {
@@ -241,6 +415,7 @@ export async function syncCalendly() {
 
   return {
     events: events.length, invitees: people.size, demoDatesUpdated: updated,
+    markedAttended: attended, flaggedNoShow: noShows, noShowRebooked: rebooked,
     handMovedStamped: handMoved, ...interviews,
   };
 }

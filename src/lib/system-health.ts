@@ -7,6 +7,7 @@
  * Slack on a change. */
 import { REAL_DESPITE_STAFF_EMAIL } from "@/lib/cases/provider";
 import { env } from "@/lib/env";
+import { SALES_STAGES } from "@/lib/hubspot/stages";
 import { selectAll, supabaseService } from "@/lib/supabase/server";
 
 export type Level = "ok" | "warn" | "bad" | "unknown";
@@ -81,7 +82,7 @@ const FEEDS: { key: string; label: string; what: string; cadence: string; staleM
   { key: "meta", label: "Meta leads", what: "Lead-form submissions into HubSpot + Slack", cadence: "every minute", staleMin: 6, kinds: ["meta", "meta_full"] },
   { key: "stripe", label: "Stripe", what: "Customers, payments, subscriptions", cadence: "every 15 min", staleMin: 50, kinds: ["stripe"] },
   { key: "cases", label: "Cases (PostHog)", what: "Submitted cases, rollups, UI usage", cadence: "hourly + on new case", staleMin: 150, kinds: ["cases"] },
-  { key: "calendly", label: "Calendly", what: "Demo dates onto deals", cadence: "every 5 min", staleMin: 20, kinds: ["calendly"] },
+  { key: "calendly", label: "Calendly", what: "Demo dates and attended / no-show onto deals", cadence: "every 5 min", staleMin: 20, kinds: ["calendly"] },
   { key: "quo", label: "Quo calls & texts", what: "Dials and SMS per rep", cadence: "every 5 min", staleMin: 20, kinds: ["quo", "quo_full", "quo_messages_full"] },
   { key: "meta_spend", label: "Meta ad spend", what: "Daily spend, per-ad insights", cadence: "every 6 h", staleMin: 13 * 60, kinds: ["meta_spend", "meta_spend_full"] },
   { key: "readai", label: "Read.ai call notes", what: "Transcript facts onto HubSpot companies, deals, notes, tasks", cadence: "on meeting end + retry every 10 min", staleMin: 40, kinds: ["readai"] },
@@ -311,6 +312,21 @@ export async function systemHealth(): Promise<SystemHealth> {
     "Read the error. An 'anthropic -> 404 ... was retired' means the default model in env.ts (or ANTHROPIC_MODEL) must move to a current one; once fixed the cron re-reads them, and a row that used up its five attempts needs `attempts` set back to 0.",
     ((unreadCalls ?? []) as { session_id: string; title: string | null; owner_email: string | null; started_at: string | null; error: string | null; attempts: number }[])
       .map((r) => ({ id: r.session_id, label: r.title ?? r.session_id, detail: `${r.started_at?.slice(0, 16) ?? "?"} · ${r.owner_email ?? "?"} · ${r.attempts} attempts · ${(r.error ?? "not processed yet").slice(0, 140)}` })), 1, 1);
+
+  // A booked demo whose slot passed days ago and that is neither attended nor
+  // a no-show. The Calendly sync decides attendance on evidence and flags a
+  // no-show a day after a slot with none - but only where a recording was to
+  // be expected. A slot hosted by someone who is not on Read.ai leaves no
+  // evidence either way, so it is left for a human; these are those.
+  const day = (ms: number) => new Date(ms).toISOString().slice(0, 10);
+  const { data: pastDemos } = await sb.from("deals").select("hubspot_id, name, properties")
+    .eq("stage", SALES_STAGES.demoScheduled)
+    .gte("properties->>sw_demo_date", day(now - 30 * 24 * HOUR)).lt("properties->>sw_demo_date", day(now - 2 * 24 * HOUR)).limit(500);
+  const unjudged = ((pastDemos ?? []) as { hubspot_id: string; name: string | null; properties: Record<string, string | null> | null }[])
+    .filter((d) => String(d.properties?.sw_demo_completed ?? "") !== "true" && !d.properties?.sw_demo_outcome);
+  mk("demo_no_outcome", "Past demos with no outcome", "A demo counts as run only on evidence (a Read.ai recording with the firm on it, a rep's mark, the deal moved to Demo Completed) and is flagged a no-show a day after a slot with none. These slots passed two or more days ago and are neither: no host of the slot is on Read.ai, so silence proves nothing and the sync will not guess. They count as neither a demo run nor a no-show to re-book.",
+    "Set 'Demo Outcome' on the deal (Attended or No-show), or mark the meeting's outcome in HubSpot. To stop it recurring, have the host open the Read.ai connect link so their demos are recorded.",
+    unjudged.map((d) => ({ id: d.hubspot_id, label: d.name ?? d.hubspot_id, detail: `demo ${(d.properties?.sw_demo_date ?? "").slice(0, 10)}` })), 1);
 
   // Firms with a case or signup but no domain - their next case will drop.
   const noDomain = companies.filter((c) => !c.domain && (c.first_case_at || c.signed_up_at));

@@ -427,6 +427,18 @@ export function hasFutureDemo(d: DealRow, now: Date): boolean {
   return demo.slice(0, 10) >= now.toISOString().slice(0, 10);
 }
 
+/** A booked demo the firm did not turn up for, whose slot fell in the last
+ * `days`. `sw_demo_outcome` is written by the Calendly sync (rule in
+ * `lib/demo-outcome.ts`); the flag clears when the firm re-books, so this is
+ * the list still to chase. It used to be counted from HubSpot meetings marked
+ * "No show", compared against a lowercase value HubSpot never sends, so the
+ * tile had read 0 since it was built. */
+export function isRecentNoShow(d: DealRow, now: Date, days = 7): boolean {
+  if (String(d.properties?.sw_demo_outcome ?? "") !== "no_show") return false;
+  const demo = (d.properties?.sw_demo_date ?? "").slice(0, 10);
+  return !!demo && demo >= subDays(now, days).toISOString().slice(0, 10) && demo <= now.toISOString().slice(0, 10);
+}
+
 function firstResponseHours(d: DealRow, activities: ActivityRow[]): number | null {
   const explicit = d.properties?.sw_first_response_hours;
   if (explicit) return Number(explicit);
@@ -800,7 +812,7 @@ export async function aeDashboard(ownerId?: string | null) {
       qualified: salesDeals.filter((d) => d.stage === SALES_STAGES.qualified).length,
       demosBooked: salesDeals.filter((d) => d.stage === SALES_STAGES.demoScheduled).length,
       demosCompleted: salesDeals.filter((d) => reachedAtLeast(d, SALES_STAGES.demoCompleted)).length,
-      demoNoShows: weekActs.filter((a) => a.outcome === "no_show").length,
+      demoNoShows: salesDeals.filter((d) => isRecentNoShow(d, now)).length,
       firstCasesIdentified: salesDeals.filter((d) => d.stage === SALES_STAGES.firstCaseIdentified).length,
       firstCaseCommitments: salesDeals.filter((d) => d.stage === SALES_STAGES.firstCaseCommitted).length,
       newFirmsClosed: salesDeals.filter((d) => d.stage === SALES_STAGES.closedWon).length,

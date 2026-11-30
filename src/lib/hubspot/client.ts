@@ -294,6 +294,18 @@ export async function hsUpdateProperties(
   );
 }
 
+/** Blank properties on a record. `hsUpdateProperties` drops empty values on
+ * purpose (a missing figure must never wipe a real one), so clearing is its
+ * own explicit call. */
+export async function hsClearProperties(object: string, id: string, names: string[]): Promise<WriteResult> {
+  if (!names.length) return { ok: true };
+  return guardedWrite(() =>
+    hsRequest<{ id: string }>("PATCH", `/crm/v3/objects/${object}/${id}`, {
+      properties: Object.fromEntries(names.map((n) => [n, ""])),
+    }),
+  );
+}
+
 export async function hsCreateObject(
   object: string,
   properties: Record<string, string>,

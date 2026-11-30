@@ -9,7 +9,7 @@ import { CHANNEL_WORD, fmtHours, speedToLeadReport } from "@/lib/speed-to-lead";
 import { loadSettings } from "@/lib/settings";
 import {
   FOLLOWUP_GRACE_DAYS, buildLastTouchLookup, buildTouchMaps, fetchCore,
-  billingRetentionReport, hasFutureDemo, isOpenSalesDeal, isTaskSuperseded,
+  billingRetentionReport, hasFutureDemo, isOpenSalesDeal, isRecentNoShow, isTaskSuperseded,
   monthlyRevenueBreakdown, retentionReport,
   type ActivityRow, type CompanyRow, type DealRow, type RetentionMember,
 } from "@/lib/queries";
@@ -209,7 +209,13 @@ const METRICS: Record<string, { label: string; rows: (ctx: Ctx) => DrillRow[] }>
   },
   visits_7d: { label: "In-person visits (7d)", rows: (ctx) => activityRows(ctx, (a) => a.activity_type === "in_person_visit") },
   connected_7d: { label: "Connected conversations (7d)", rows: (ctx) => activityRows(ctx, (a) => a.outcome === "connected") },
-  demo_noshows_7d: { label: "Demo no-shows (7d)", rows: (ctx) => activityRows(ctx, (a) => a.outcome === "no_show") },
+  demo_noshows_7d: {
+    label: "Demo no-shows (7d)",
+    rows: (ctx) => ctx.deals
+      .filter((d) => isRecentNoShow(d, ctx.now))
+      .sort((a, b) => (b.properties?.sw_demo_date ?? "").localeCompare(a.properties?.sw_demo_date ?? ""))
+      .map((d) => dealRow(ctx, d, `No-show on ${(d.properties?.sw_demo_date ?? "").slice(0, 10)} - re-book`)),
+  },
   qualified: { label: "Qualified (open)", rows: stageMetric(SALES_STAGES.qualified) },
   demos_booked: { label: "Demos booked", rows: stageMetric(SALES_STAGES.demoScheduled) },
   demos_completed: {
