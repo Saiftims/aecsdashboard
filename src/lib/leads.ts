@@ -9,7 +9,7 @@
  * plus contacts that converted) and merged with the sheet, keyed by person. */
 import { hsAssociationsBatch, hsRequest, type HsObject } from "@/lib/hubspot/client";
 import { SALES_PIPELINE_ID } from "@/lib/hubspot/stages";
-import { isInHouseCampaign } from "@/lib/meta/campaigns";
+import { inHouseQualified } from "@/lib/meta/campaigns";
 import { loadMetaSheetRows, normName } from "@/lib/meta-leads";
 import { localDayLabel } from "@/lib/rep-activity";
 import { supabaseService } from "@/lib/supabase/server";
@@ -103,7 +103,7 @@ const utcMonthKey = (iso: string) => iso.slice(0, 7);
 interface MetaLeadRow {
   leadgen_id: string; created_time: string; form_name: string | null;
   full_name: string | null; email: string | null; company: string | null; is_test: boolean;
-  campaign_name: string | null;
+  campaign_name: string | null; answers: Record<string, unknown> | null;
 }
 
 /** Every raw Meta submission in the `meta_leads` archive (all of them, not
@@ -115,7 +115,7 @@ interface MetaLeadRow {
 async function loadMetaApiLeads(untilIso: string): Promise<MetaLeadRow[]> {
   try {
     const { data, error } = await supabaseService().from("meta_leads")
-      .select("leadgen_id, created_time, form_name, full_name, email, company, is_test, campaign_name")
+      .select("leadgen_id, created_time, form_name, full_name, email, company, is_test, campaign_name, answers")
       .eq("is_test", false).lte("created_time", untilIso)
       .order("created_time", { ascending: true }).limit(10000);
     if (error) throw error;
@@ -167,10 +167,11 @@ export async function collectLeads(since: Date, now = new Date(), scopeOf: (at: 
     const metaFirst = new Map<string, string>();
     // People whose form fill came from the in-house campaign, which FlyTech
     // does not screen: qualified on arrival, exactly as the push to HubSpot
-    // treats them (`isInHouseCampaign`).
+    // treats them - unless they answered No to the personal-injury question
+    // (`inHouseQualified`).
     const inHouse = new Set<string>();
     for (const r of metaApi) {
-      const qualifiedInHouse = isInHouseCampaign(r.campaign_name);
+      const qualifiedInHouse = inHouseQualified(r.campaign_name, r.answers);
       for (const k of [r.email ?? "", normName(r.full_name)].filter(Boolean)) {
         if (!metaFirst.has(k)) metaFirst.set(k, r.created_time);
         if (qualifiedInHouse) inHouse.add(k);

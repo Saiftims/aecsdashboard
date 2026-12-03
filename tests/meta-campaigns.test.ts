@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { isInHouseCampaign } from "@/lib/meta/campaigns";
+import { inHouseQualified, isInHouseCampaign, saidNoToPersonalInjury } from "@/lib/meta/campaigns";
 import { sumSpendByDay } from "@/lib/meta/client";
 
 describe("sumSpendByDay", () => {
@@ -37,5 +37,36 @@ describe("isInHouseCampaign", () => {
     expect(isInHouseCampaign(null)).toBe(false);
     expect(isInHouseCampaign(undefined)).toBe(false);
     expect(isInHouseCampaign("")).toBe(false);
+  });
+});
+
+describe("inHouseQualified", () => {
+  const form = (pi: string, side = "plaintiff") => ({
+    "do_you_handle_personal_injury_cases?": pi,
+    "do_you_handle_plaintiff_or_defense_cases?": side,
+    full_name: "A Lawyer",
+    company_name: "No Limit Law",
+  });
+
+  it("qualifies an in-house lead on arrival", () => {
+    expect(inHouseQualified("SW_InHouse_Leads", form("yes"))).toBe(true);
+    expect(inHouseQualified("SW_InHouse_Leads", form("yes", "defense"))).toBe(true);
+    expect(inHouseQualified("SW_InHouse_Leads", {})).toBe(true);
+    expect(inHouseQualified("SW_InHouse_Leads", null)).toBe(true);
+  });
+
+  it("does not qualify one who answered No to personal injury - FlyTech's form closes on that answer", () => {
+    expect(inHouseQualified("SW_InHouse_Leads", form("no"))).toBe(false);
+    expect(inHouseQualified("SW_InHouse_Leads", form(" No "))).toBe(false);
+    expect(saidNoToPersonalInjury({ "does_you_handle_personal_injury_cases?": "no" })).toBe(true);
+  });
+
+  it("reads only the personal-injury question, never another field that happens to say no", () => {
+    expect(saidNoToPersonalInjury({ "do_you_handle_personal_injury_cases?": "yes", company_name: "no" })).toBe(false);
+    expect(saidNoToPersonalInjury({ "do_you_handle_plaintiff_or_defense_cases?": "no" })).toBe(false);
+  });
+
+  it("never qualifies a FlyTech lead - the sheet decides those", () => {
+    expect(inHouseQualified("FlyTech_Leads", form("yes"))).toBe(false);
   });
 });

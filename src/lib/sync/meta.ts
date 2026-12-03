@@ -16,7 +16,7 @@ import {
   dailyAccountSpend, dailyAdInsights, imageUrlsByHash, listAds, listForms, listLeads, pageAccessToken,
   readCreatives, type MetaCreative, type MetaLead,
 } from "@/lib/meta/client";
-import { isInHouseCampaign } from "@/lib/meta/campaigns";
+import { isInHouseCampaign, saidNoToPersonalInjury } from "@/lib/meta/campaigns";
 import { loadMetaSheetRows, normName } from "@/lib/meta-leads";
 import { must, supabaseService } from "@/lib/supabase/server";
 
@@ -66,7 +66,9 @@ export async function announceOnSlack(args: {
     `*Owner:* ${owner}`,
     `*Source:* Meta ad form${args.form ? ` · ${args.form}` : ""}`,
     args.inHouse
-      ? "*In-house campaign:* qualified on arrival (not screened by FlyTech)"
+      ? args.qualified === false
+        ? "*In-house campaign:* answered No to personal injury on the form (unqualified)"
+        : "*In-house campaign:* qualified on arrival (not screened by FlyTech)"
       : args.qualified === null ? "" : `*FlyTech sheet:* ${args.qualified ? "on it (qualified)" : "not on it yet (unqualified)"}`,
     args.answers ? `*Answers:* ${args.answers}` : "",
   ].filter(Boolean);
@@ -236,8 +238,11 @@ export async function syncMetaLeads(sinceMs?: number) {
     // In-house leads never wait for the sheet, and are decided even when the
     // sheet cannot be read.
     const inHouse = isInHouseCampaign(lead.campaign_name);
-    const via = inHouse ? "in-house campaign" : qualifiedVia(lead);
-    const qualified = inHouse ? true : sheet ? via !== null : null;
+    // ... except one who answered No to the personal-injury question, which
+    // FlyTech's form would not have let through at all.
+    const saidNo = inHouse && saidNoToPersonalInjury(lead.answers);
+    const via = inHouse ? (saidNo ? null : "in-house campaign") : qualifiedVia(lead);
+    const qualified = inHouse ? !saidNo : sheet ? via !== null : null;
     const r = await pushLeadToHubSpot(lead, stageFor(qualified));
     stats.pushed += 1;
     if (r.contactCreated) stats.contactsCreated += 1;
