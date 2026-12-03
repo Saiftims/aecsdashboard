@@ -7,8 +7,11 @@
  * dies with the token it came from, so that one must be long-lived (a system
  * user token, or a user token exchanged for a 60-day one).
  *
- * The Silent Witness page is 852956741232072; every ad in act_993053423296349
- * runs on it. */
+ * The Silent Witness page is 852956741232072; every ad runs on it, in either
+ * ad account - act_993053423296349 (FlyTech's) or act_28858447950500592
+ * (in-house, December 2026). Lead forms belong to the PAGE, so one read
+ * covers both; ads and spend are read per account (`env.metaAdAccountIds()`)
+ * and added together. */
 import { env } from "@/lib/env";
 
 const GRAPH = "https://graph.facebook.com/v21.0";
@@ -99,14 +102,21 @@ export interface MetaAd {
   created_time: string;
   updated_time: string;
   issues_info?: unknown[];
+  /** The ad account it was read from (`act_...`); set by `listAds`. */
+  account: string;
 }
 
-/** Every ad in the account, any status. */
+/** Every ad in every account, any status, tagged with its account. */
 export async function listAds(): Promise<MetaAd[]> {
-  return allPages<MetaAd>(`${env.metaAdAccountId()}/ads`, env.metaAdsToken(), {
-    fields: "id,name,status,effective_status,adset{id,name},campaign{id,name,objective},creative{id},created_time,updated_time,issues_info",
-    limit: "200",
-  });
+  const out: MetaAd[] = [];
+  for (const account of env.metaAdAccountIds()) {
+    const ads = await allPages<Omit<MetaAd, "account">>(`${account}/ads`, env.metaAdsToken(), {
+      fields: "id,name,status,effective_status,adset{id,name},campaign{id,name,objective},creative{id},created_time,updated_time,issues_info",
+      limit: "200",
+    });
+    out.push(...ads.map((a) => ({ ...a, account })));
+  }
+  return out;
 }
 
 export interface MetaCreative {
@@ -145,15 +155,19 @@ export async function readCreatives(ids: string[]): Promise<Map<string, MetaCrea
   return out;
 }
 
-/** Permanent-ish URLs for ad images by hash (the account's image library). */
+/** Permanent-ish URLs for ad images by hash. An image library belongs to one
+ * account, so every account is asked about every hash; each answers only for
+ * the ones it holds. */
 export async function imageUrlsByHash(hashes: string[]): Promise<Map<string, string>> {
   const out = new Map<string, string>();
-  for (let i = 0; i < hashes.length; i += 50) {
-    const r = await graph<{ data: { hash: string; url?: string; permalink_url?: string }[] }>(
-      `${env.metaAdAccountId()}/adimages`, env.metaAdsToken(),
-      { hashes: JSON.stringify(hashes.slice(i, i + 50)), fields: "hash,url,permalink_url" },
-    ).catch(() => ({ data: [] }));
-    for (const im of r.data ?? []) if (im.url) out.set(im.hash, im.url);
+  for (const account of env.metaAdAccountIds()) {
+    for (let i = 0; i < hashes.length; i += 50) {
+      const r = await graph<{ data: { hash: string; url?: string; permalink_url?: string }[] }>(
+        `${account}/adimages`, env.metaAdsToken(),
+        { hashes: JSON.stringify(hashes.slice(i, i + 50)), fields: "hash,url,permalink_url" },
+      ).catch(() => ({ data: [] }));
+      for (const im of r.data ?? []) if (im.url) out.set(im.hash, im.url);
+    }
   }
   return out;
 }
@@ -183,10 +197,10 @@ const leadsIn = (r: ActionRow) =>
  * overwrote six weeks of real spend with zeros (found 2026-10-21; Sep read
  * $1,141 against $7,225). Asked on their own, the metrics come back correct. */
 async function insightsSplit<K extends string>(
-  params: Record<string, string>, metricFields: string, actionFields: string,
+  account: string, params: Record<string, string>, metricFields: string, actionFields: string,
   key: (r: { date_start: string } & Record<string, unknown>) => K,
 ) {
-  const path = `${env.metaAdAccountId()}/insights`;
+  const path = `${account}/insights`;
   type Row = { date_start: string } & Record<string, unknown> & ActionRow;
   const [metrics, actions] = await Promise.all([
     allPages<Row>(path, env.metaAdsToken(), { ...params, fields: metricFields }),
@@ -198,11 +212,13 @@ async function insightsSplit<K extends string>(
 }
 
 /** Throws when the daily rows do not add up to what Meta says the account
- * spent over the same window - a zeroed breakdown must never be written. */
-async function assertMatchesAccountTotal(since: string, until: string, sumCents: number, what: string) {
-  const total = await accountSpendTotal(since, until);
+ * spent over the same window - a zeroed breakdown must never be written.
+ * Checked per account, so a zeroed small account cannot hide inside the 1%
+ * tolerance of a large one. */
+async function assertMatchesAccountTotal(account: string, since: string, until: string, sumCents: number, what: string) {
+  const total = await accountSpendTotal(account, since, until);
   if (total > 0 && Math.abs(sumCents - total) > Math.max(100, total * 0.01)) {
-    throw new Error(`Meta ${what} ${since}..${until} sums to ${sumCents} cents but the account total is ${total}; not writing`);
+    throw new Error(`Meta ${what} ${account} ${since}..${until} sums to ${sumCents} cents but the account total is ${total}; not writing`);
   }
 }
 
@@ -217,34 +233,36 @@ export async function dailyAdInsights(since: string, until: string): Promise<Met
     const chunkEnd = monthEnd < end ? monthEnd : end;
     const from = cursor.toISOString().slice(0, 10);
     const to = chunkEnd.toISOString().slice(0, 10);
-    const { metrics, extra } = await insightsSplit({
-      level: "ad",
-      time_increment: "1",
-      time_range: JSON.stringify({ since: from, until: to }),
-      limit: "500",
-    }, "ad_id,spend,impressions,reach,clicks", "ad_id,inline_link_clicks,actions", (r) => `${r.ad_id}|${r.date_start}`);
-    let sum = 0;
-    for (const r of metrics) {
-      const e = extra.get(`${r.ad_id}|${r.date_start}`);
-      const spendCents = Math.round(Number(r.spend ?? 0) * 100);
-      sum += spendCents;
-      out.push({
-        adId: String(r.ad_id), day: r.date_start, spendCents,
-        impressions: Number(r.impressions ?? 0), reach: Number(r.reach ?? 0),
-        clicks: Number(r.clicks ?? 0), linkClicks: Number(e?.inline_link_clicks ?? 0),
-        leads: e ? leadsIn(e) : 0,
-      });
+    for (const account of env.metaAdAccountIds()) {
+      const { metrics, extra } = await insightsSplit(account, {
+        level: "ad",
+        time_increment: "1",
+        time_range: JSON.stringify({ since: from, until: to }),
+        limit: "500",
+      }, "ad_id,spend,impressions,reach,clicks", "ad_id,inline_link_clicks,actions", (r) => `${r.ad_id}|${r.date_start}`);
+      let sum = 0;
+      for (const r of metrics) {
+        const e = extra.get(`${r.ad_id}|${r.date_start}`);
+        const spendCents = Math.round(Number(r.spend ?? 0) * 100);
+        sum += spendCents;
+        out.push({
+          adId: String(r.ad_id), day: r.date_start, spendCents,
+          impressions: Number(r.impressions ?? 0), reach: Number(r.reach ?? 0),
+          clicks: Number(r.clicks ?? 0), linkClicks: Number(e?.inline_link_clicks ?? 0),
+          leads: e ? leadsIn(e) : 0,
+        });
+      }
+      await assertMatchesAccountTotal(account, from, to, sum, "per-ad daily spend");
     }
-    await assertMatchesAccountTotal(from, to, sum, "per-ad daily spend");
     cursor = new Date(Date.UTC(chunkEnd.getUTCFullYear(), chunkEnd.getUTCMonth(), chunkEnd.getUTCDate() + 1));
   }
   return out;
 }
 
-/** Account spend over a whole window in ONE number, for checking that the
- * daily rows add up to what Meta says the account spent. */
-export async function accountSpendTotal(since: string, until: string): Promise<number> {
-  const rows = await allPages<{ spend?: string }>(`${env.metaAdAccountId()}/insights`, env.metaAdsToken(), {
+/** One account's spend over a whole window in ONE number, for checking that
+ * the daily rows add up to what Meta says the account spent. */
+export async function accountSpendTotal(account: string, since: string, until: string): Promise<number> {
+  const rows = await allPages<{ spend?: string }>(`${account}/insights`, env.metaAdsToken(), {
     level: "account", fields: "spend", time_range: JSON.stringify({ since, until }),
   });
   return Math.round(rows.reduce((a, r) => a + Number(r.spend ?? 0), 0) * 100);
@@ -260,26 +278,52 @@ export interface MetaDailySpend {
   leads: number;
 }
 
-/** Account-level spend per day between two YYYY-MM-DD dates (inclusive).
+/** Add per-account days into one row per day. Every account is in the same
+ * timezone (America/Los_Angeles) and currency, so a day means the same thing
+ * in each. Pure; tested. */
+export function sumSpendByDay(perAccount: MetaDailySpend[][]): MetaDailySpend[] {
+  const byDay = new Map<string, MetaDailySpend>();
+  for (const days of perAccount) {
+    for (const d of days) {
+      const t = byDay.get(d.day);
+      if (!t) { byDay.set(d.day, { ...d }); continue; }
+      t.spendCents += d.spendCents;
+      t.impressions += d.impressions;
+      t.clicks += d.clicks;
+      t.leads += d.leads;
+    }
+  }
+  return [...byDay.values()].sort((a, b) => a.day.localeCompare(b.day));
+}
+
+/** Spend per day between two YYYY-MM-DD dates (inclusive), every ad account
+ * added together - `meta_ad_spend_daily` holds one row per day, and CAC wants
+ * the whole Meta bill whoever ran the ads. Each account is read and checked
+ * against its own total; if one cannot be read the whole call throws, so a
+ * day is never written with part of the spend missing.
  * Needs only `ads_read`, so it uses `META_ADS_TOKEN` when set. Meta caps a
  * single insights request at 37 months, far beyond anything asked here. */
 export async function dailyAccountSpend(since: string, until: string): Promise<MetaDailySpend[]> {
-  const { metrics, extra } = await insightsSplit({
-    level: "account",
-    time_increment: "1",
-    time_range: JSON.stringify({ since, until }),
-    limit: "500",
-  }, "spend,impressions,clicks", "actions", (r) => r.date_start);
-  const days = metrics.map((r) => {
-    const e = extra.get(r.date_start);
-    return {
-      day: r.date_start,
-      spendCents: Math.round(Number(r.spend ?? 0) * 100),
-      impressions: Number(r.impressions ?? 0),
-      clicks: Number(r.clicks ?? 0),
-      leads: e ? leadsIn(e) : 0,
-    };
-  });
-  await assertMatchesAccountTotal(since, until, days.reduce((a, d) => a + d.spendCents, 0), "daily spend");
-  return days;
+  const perAccount: MetaDailySpend[][] = [];
+  for (const account of env.metaAdAccountIds()) {
+    const { metrics, extra } = await insightsSplit(account, {
+      level: "account",
+      time_increment: "1",
+      time_range: JSON.stringify({ since, until }),
+      limit: "500",
+    }, "spend,impressions,clicks", "actions", (r) => r.date_start);
+    const days = metrics.map((r) => {
+      const e = extra.get(r.date_start);
+      return {
+        day: r.date_start,
+        spendCents: Math.round(Number(r.spend ?? 0) * 100),
+        impressions: Number(r.impressions ?? 0),
+        clicks: Number(r.clicks ?? 0),
+        leads: e ? leadsIn(e) : 0,
+      };
+    });
+    await assertMatchesAccountTotal(account, since, until, days.reduce((a, d) => a + d.spendCents, 0), "daily spend");
+    perAccount.push(days);
+  }
+  return sumSpendByDay(perAccount);
 }

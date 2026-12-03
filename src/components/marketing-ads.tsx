@@ -191,7 +191,7 @@ export function MarketingAds({ report, ranges }: { report: MarketingReport; rang
                   <div className="flex items-center gap-3 text-xs text-zinc-500">
                     {a.firstDay ? <span>{a.activeDays} active day{a.activeDays === 1 ? "" : "s"} · {a.firstDay} → {a.lastDay}</span> : <span>no delivery in window</span>}
                     {a.postUrl ? <a href={a.postUrl} target="_blank" rel="noreferrer" className="text-blue-600 hover:underline dark:text-blue-400">Post</a> : null}
-                    <a href={`https://adsmanager.facebook.com/adsmanager/manage/ads?act=993053423296349&selected_ad_ids=${a.adId}`} target="_blank" rel="noreferrer" className="text-blue-600 hover:underline dark:text-blue-400">Ads Manager</a>
+                    <a href={`https://adsmanager.facebook.com/adsmanager/manage/ads?act=${a.accountId}&selected_ad_ids=${a.adId}`} target="_blank" rel="noreferrer" className="text-blue-600 hover:underline dark:text-blue-400">Ads Manager</a>
                   </div>
                 </div>
                 {a.issues ? <div className="mt-2"><Callout tone="bad">{a.issues}</Callout></div> : null}

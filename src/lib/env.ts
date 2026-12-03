@@ -37,7 +37,17 @@ export const env = {
    * never-expiring system-user token can go here even while the leads token
    * above has to be re-minted. Falls back to META_ACCESS_TOKEN. */
   metaAdsToken: () => clean("META_ADS_TOKEN") || required("META_ACCESS_TOKEN"),
-  metaAdAccountId: () => clean("META_AD_ACCOUNT_ID") || "act_993053423296349",
+  /** Every ad account whose spend and ads the dashboard reports, summed.
+   * act_993053423296349 "SW" is the one FlyTech runs; act_28858447950500592
+   * "SW In-House" (December 2026) is the in-house campaign's, which FlyTech
+   * cannot see. `META_AD_ACCOUNT_IDS` (comma-separated) overrides the list;
+   * the older single `META_AD_ACCOUNT_ID` is still honoured on its own. */
+  metaAdAccountIds: (): string[] => {
+    const listed = (clean("META_AD_ACCOUNT_IDS") || clean("META_AD_ACCOUNT_ID"))
+      .split(",").map((s) => s.trim()).filter(Boolean)
+      .map((id) => (id.startsWith("act_") ? id : `act_${id}`));
+    return listed.length ? [...new Set(listed)] : ["act_993053423296349", "act_28858447950500592"];
+  },
   /** HubSpot writes are gated: nothing is written unless explicitly enabled. */
   hubspotWritesEnabled: () => clean("HUBSPOT_APPLY") === "true",
   /** Anthropic key for transcript extraction (Read.ai call notes). */

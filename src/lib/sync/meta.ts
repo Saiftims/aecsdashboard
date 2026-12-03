@@ -16,6 +16,7 @@ import {
   dailyAccountSpend, dailyAdInsights, imageUrlsByHash, listAds, listForms, listLeads, pageAccessToken,
   readCreatives, type MetaCreative, type MetaLead,
 } from "@/lib/meta/client";
+import { isInHouseCampaign } from "@/lib/meta/campaigns";
 import { loadMetaSheetRows, normName } from "@/lib/meta-leads";
 import { must, supabaseService } from "@/lib/supabase/server";
 
@@ -30,7 +31,9 @@ const ALEX_STAGES = new Set<string>([SALES_STAGES.unqualified, SALES_STAGES.mql,
  * person on its sheet - form tab (qualified) or booking tab (booked a demo) -
  * else Unqualified Lead. The sheet's form tab fills within seconds of the
  * submission, so this is usually decidable at push time; a lead qualified
- * later is promoted by `promoteQualified`. */
+ * later is promoted by `promoteQualified`. A lead from the IN-HOUSE campaign
+ * has no sheet behind it and is qualified on arrival (plan approved
+ * 2026-12-02; `isInHouseCampaign` in `lib/meta/campaigns.ts`). */
 function stageFor(qualified: boolean | null): string {
   return qualified ? SALES_STAGES.mql : SALES_STAGES.unqualified;
 }
@@ -48,6 +51,8 @@ export async function announceOnSlack(args: {
   repeat?: { stage: string; ownerId: string | null; submittedAt: string };
   /** An existing Unqualified deal just moved to MQL because FlyTech qualified it. */
   promoted?: { via: string };
+  /** The lead came from the in-house campaign, which FlyTech does not screen. */
+  inHouse?: boolean;
 }): Promise<boolean> {
   const url = env.slackWebhookUrl();
   if (!url) return false;
@@ -60,7 +65,9 @@ export async function announceOnSlack(args: {
     args.company ? `*Company:* ${args.company}` : "",
     `*Owner:* ${owner}`,
     `*Source:* Meta ad form${args.form ? ` · ${args.form}` : ""}`,
-    args.qualified === null ? "" : `*FlyTech sheet:* ${args.qualified ? "on it (qualified)" : "not on it yet (unqualified)"}`,
+    args.inHouse
+      ? "*In-house campaign:* qualified on arrival (not screened by FlyTech)"
+      : args.qualified === null ? "" : `*FlyTech sheet:* ${args.qualified ? "on it (qualified)" : "not on it yet (unqualified)"}`,
     args.answers ? `*Answers:* ${args.answers}` : "",
   ].filter(Boolean);
   const headline = args.promoted
@@ -143,7 +150,7 @@ export async function syncMetaAds(since: string, until: string) {
   const adRows = ads.map((a) => {
     const f = creativeFields(a.creative?.id ? creatives.get(a.creative.id) : undefined);
     return {
-      ad_id: a.id, name: a.name, status: a.status, effective_status: a.effective_status,
+      ad_id: a.id, account_id: a.account, name: a.name, status: a.status, effective_status: a.effective_status,
       adset_id: a.adset?.id ?? null, adset_name: a.adset?.name ?? null,
       campaign_id: a.campaign?.id ?? null, campaign_name: a.campaign?.name ?? null, objective: a.campaign?.objective ?? null,
       creative_id: a.creative?.id ?? null, ...f,
@@ -226,8 +233,11 @@ export async function syncMetaLeads(sinceMs?: number) {
     return hit("booking") ? "booked a demo" : hit("form") ? "on the FlyTech sheet" : null;
   };
   for (const lead of (pending ?? []) as PendingLead[]) {
-    const via = qualifiedVia(lead);
-    const qualified = sheet ? via !== null : null;
+    // In-house leads never wait for the sheet, and are decided even when the
+    // sheet cannot be read.
+    const inHouse = isInHouseCampaign(lead.campaign_name);
+    const via = inHouse ? "in-house campaign" : qualifiedVia(lead);
+    const qualified = inHouse ? true : sheet ? via !== null : null;
     const r = await pushLeadToHubSpot(lead, stageFor(qualified));
     stats.pushed += 1;
     if (r.contactCreated) stats.contactsCreated += 1;
@@ -241,6 +251,7 @@ export async function syncMetaLeads(sinceMs?: number) {
           .map(([, v]) => v).join(" · "),
         stage: r.stage,
         repeat: r.repeat ? { stage: r.stage ?? "", ownerId: r.ownerId ?? null, submittedAt: lead.created_time } : undefined,
+        inHouse,
       });
       if (ok) { stats.slacked += 1; r.note += " · Slack posted"; } else r.note += " · Slack NOT posted";
     }

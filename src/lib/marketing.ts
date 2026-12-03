@@ -7,6 +7,9 @@ export type MarketingRange = "7d" | "14d" | "30d" | "90d" | "all" | `${number}-$
 
 export interface AdPerf {
   adId: string;
+  /** Ad account number without the `act_` prefix, as Ads Manager's URL wants
+   * it: FlyTech's account or the in-house one. */
+  accountId: string;
   name: string;
   status: string;
   effectiveStatus: string;
@@ -76,7 +79,7 @@ export function rangeBounds(range: MarketingRange, now = new Date()): { since: s
 export async function marketingReport(range: MarketingRange = "30d", now = new Date()): Promise<MarketingReport> {
   const { since, until, label } = rangeBounds(range, now);
   type AdRow = {
-    ad_id: string; name: string | null; status: string | null; effective_status: string | null;
+    ad_id: string; account_id: string | null; name: string | null; status: string | null; effective_status: string | null;
     adset_id: string | null; adset_name: string | null; campaign_id: string | null; campaign_name: string | null;
     title: string | null; body: string | null; cta: string | null; form_id: string | null;
     image_url: string | null; thumbnail_url: string | null; video_id: string | null; post_id: string | null;
@@ -121,7 +124,7 @@ export async function marketingReport(range: MarketingRange = "30d", now = new D
     const leads = sum((r) => r.leads);
     const active = rows.filter((r) => r.impressions > 0 || r.spend_cents > 0);
     return {
-      adId: a.ad_id, name: a.name ?? a.ad_id, status: a.status ?? "", effectiveStatus: a.effective_status ?? "",
+      adId: a.ad_id, accountId: (a.account_id ?? "act_993053423296349").replace(/^act_/, ""), name: a.name ?? a.ad_id, status: a.status ?? "", effectiveStatus: a.effective_status ?? "",
       campaign: a.campaign_name ?? "", campaignId: a.campaign_id ?? "", adset: a.adset_name ?? "", adsetId: a.adset_id ?? "",
       title: a.title, body: a.body, cta: a.cta, formId: a.form_id,
       hasImage: !!(a.image_url || a.thumbnail_url), isVideo: !!a.video_id,

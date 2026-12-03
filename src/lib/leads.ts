@@ -9,6 +9,7 @@
  * plus contacts that converted) and merged with the sheet, keyed by person. */
 import { hsAssociationsBatch, hsRequest, type HsObject } from "@/lib/hubspot/client";
 import { SALES_PIPELINE_ID } from "@/lib/hubspot/stages";
+import { isInHouseCampaign } from "@/lib/meta/campaigns";
 import { loadMetaSheetRows, normName } from "@/lib/meta-leads";
 import { localDayLabel } from "@/lib/rep-activity";
 import { supabaseService } from "@/lib/supabase/server";
@@ -21,10 +22,12 @@ export type LeadSource =
  * (qualified) or not (unqualified). Both are MQLs (owner, 2026-10-13: "pull
  * them both in as MQLs and just identify the difference"); the raw feed is
  * `meta_leads`, read from the Graph API, and HubSpot's Facebook integration
- * also creates a contact for every one. */
+ * also creates a contact for every one. A lead from the in-house campaign
+ * (`SW_InHouse...`, from December 2026) has no sheet behind it and counts as
+ * qualified on arrival - the same rule that puts its deal in New MQL. */
 export const LEAD_SOURCES: { key: LeadSource; label: string; color: string }[] = [
-  { key: "metaForm", label: "Meta form - qualified (on FlyTech sheet)", color: "hsl(210 70% 50%)" },
-  { key: "metaUnqualified", label: "Meta form - unqualified (not on sheet)", color: "hsl(200 45% 68%)" },
+  { key: "metaForm", label: "Meta form - qualified", color: "hsl(210 70% 50%)" },
+  { key: "metaUnqualified", label: "Meta form - unqualified", color: "hsl(200 45% 68%)" },
   { key: "metaBooking", label: "Meta direct booking", color: "hsl(265 55% 58%)" },
   { key: "metaRepeat", label: "Meta - existing lead came back", color: "hsl(205 60% 75%)" },
   { key: "calendly", label: "Calendly booking", color: "hsl(160 55% 42%)" },
@@ -100,6 +103,7 @@ const utcMonthKey = (iso: string) => iso.slice(0, 7);
 interface MetaLeadRow {
   leadgen_id: string; created_time: string; form_name: string | null;
   full_name: string | null; email: string | null; company: string | null; is_test: boolean;
+  campaign_name: string | null;
 }
 
 /** Every raw Meta submission in the `meta_leads` archive (all of them, not
@@ -111,7 +115,7 @@ interface MetaLeadRow {
 async function loadMetaApiLeads(untilIso: string): Promise<MetaLeadRow[]> {
   try {
     const { data, error } = await supabaseService().from("meta_leads")
-      .select("leadgen_id, created_time, form_name, full_name, email, company, is_test")
+      .select("leadgen_id, created_time, form_name, full_name, email, company, is_test, campaign_name")
       .eq("is_test", false).lte("created_time", untilIso)
       .order("created_time", { ascending: true }).limit(10000);
     if (error) throw error;
@@ -161,9 +165,15 @@ export async function collectLeads(since: Date, now = new Date(), scopeOf: (at: 
     // Everyone Meta itself says filled a form, qualified or not, with the
     // moment they FIRST did (rows arrive oldest first).
     const metaFirst = new Map<string, string>();
+    // People whose form fill came from the in-house campaign, which FlyTech
+    // does not screen: qualified on arrival, exactly as the push to HubSpot
+    // treats them (`isInHouseCampaign`).
+    const inHouse = new Set<string>();
     for (const r of metaApi) {
+      const qualifiedInHouse = isInHouseCampaign(r.campaign_name);
       for (const k of [r.email ?? "", normName(r.full_name)].filter(Boolean)) {
         if (!metaFirst.has(k)) metaFirst.set(k, r.created_time);
+        if (qualifiedInHouse) inHouse.add(k);
       }
     }
     // When a person actually arrived. A deal is often made long after the
@@ -174,8 +184,9 @@ export async function collectLeads(since: Date, now = new Date(), scopeOf: (at: 
     const arrivedAt = (keys: string[], ...dates: (string | undefined | null)[]) =>
       [...dates, ...keys.map((k) => metaFirst.get(k))]
         .filter((d): d is string => !!d).sort()[0];
-    // FlyTech's sheet is the qualification record: on it = qualified.
-    const qualified = (keys: string[]) => keys.some((k) => sheetForm.has(k));
+    // FlyTech's sheet is the qualification record for FlyTech's campaign: on
+    // it = qualified. An in-house lead is qualified without it.
+    const qualified = (keys: string[]) => keys.some((k) => sheetForm.has(k) || inHouse.has(k));
     const metaFormSource = (keys: string[]): LeadSource => qualified(keys) ? "metaForm" : "metaUnqualified";
     // Everyone already represented within a scope, so no person is counted
     // twice in it.
