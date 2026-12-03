@@ -32,8 +32,8 @@ const ALEX_STAGES = new Set<string>([SALES_STAGES.unqualified, SALES_STAGES.mql,
  * else Unqualified Lead. The sheet's form tab fills within seconds of the
  * submission, so this is usually decidable at push time; a lead qualified
  * later is promoted by `promoteQualified`. A lead from the IN-HOUSE campaign
- * has no sheet behind it and is qualified on arrival (plan approved
- * 2026-12-02; `isInHouseCampaign` in `lib/meta/campaigns.ts`). */
+ * has no sheet behind it and is qualified on arrival (owner's decision,
+ * December 2026; `isInHouseCampaign` in `lib/meta/campaigns.ts`). */
 function stageFor(qualified: boolean | null): string {
   return qualified ? SALES_STAGES.mql : SALES_STAGES.unqualified;
 }
