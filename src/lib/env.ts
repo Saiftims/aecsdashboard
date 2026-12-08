@@ -73,6 +73,9 @@ export const env = {
   readaiClientId: () => clean("READAI_CLIENT_ID"),
   readaiClientSecret: () => clean("READAI_CLIENT_SECRET"),
   readaiRedirectUri: () => clean("READAI_REDIRECT_URI") || "https://gtm-dashboard-fawn.vercel.app/api/readai/oauth/callback",
+  /** Key carried in the URL Apollo posts revealed phone numbers to
+   * (`/api/webhooks/apollo?key=`). Unset, that endpoint refuses everything. */
+  apolloWebhookKey: () => clean("APOLLO_WEBHOOK_KEY"),
   /** Mercury API token, read-only, `secret-token:` prefix included. Unset, the
    * Executive page simply has no Finance section. */
   mercuryApiKey: () => clean("MERCURY_API_KEY"),
