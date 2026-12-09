@@ -62,11 +62,19 @@ function emailBody(name: string, email: string, password: string): { html: strin
 }
 
 /** `GET` - can this deployment send email (Resend key present, which domains
- * are verified)? Read-only; names no secret. */
+ * are verified)? `GET ?emailId=<id from a POST>` - what became of that email
+ * (`delivered`, `bounced` ...): a login mailed to a mailbox that does not
+ * exist yet looks exactly like a success at send time. Read-only; names no
+ * secret and never returns the email's body. */
 export async function GET(req: NextRequest) {
   const denied = cronUnauthorized(req);
   if (denied) return denied;
-  return NextResponse.json(await mailer());
+  const emailId = req.nextUrl.searchParams.get("emailId");
+  if (!emailId) return NextResponse.json(await mailer());
+  if (!/^[0-9a-f-]{36}$/i.test(emailId)) return NextResponse.json({ error: "not an email id" }, { status: 400 });
+  const { status, body } = await resend(`/emails/${emailId}`);
+  if (status !== 200) return NextResponse.json({ error: "resend", status, name: body.name, message: body.message }, { status: 502 });
+  return NextResponse.json({ emailId, to: body.to, from: body.from, subject: body.subject, lastEvent: body.last_event, createdAt: body.created_at });
 }
 
 /** Create a dashboard login and email it to the person.
