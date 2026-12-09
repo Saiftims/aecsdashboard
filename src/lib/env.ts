@@ -76,6 +76,9 @@ export const env = {
   /** Key carried in the URL Apollo posts revealed phone numbers to
    * (`/api/webhooks/apollo?key=`). Unset, that endpoint refuses everything. */
   apolloWebhookKey: () => clean("APOLLO_WEBHOOK_KEY"),
+  /** Resend API key: the one way this app can send an email (a new user's
+   * dashboard login). Vercel SENSITIVE, so it pulls as empty locally. */
+  resendApiKey: () => clean("RESEND_API_KEY"),
   /** Mercury API token, read-only, `secret-token:` prefix included. Unset, the
    * Executive page simply has no Finance section. */
   mercuryApiKey: () => clean("MERCURY_API_KEY"),
