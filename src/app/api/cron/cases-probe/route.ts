@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
 import { cronUnauthorized, env } from "@/lib/env";
 import { EXCLUDED_CASE_IDS, PostHogProvider, isTestCaseActor } from "@/lib/cases/provider";
+import { isPostHogBusy } from "@/lib/cases/posthog-busy";
 import { must, supabaseService } from "@/lib/supabase/server";
 import { recordRun, runSync, syncFailed } from "@/lib/sync/run";
 
@@ -9,9 +10,10 @@ export const maxDuration = 300;
 const STATE_KEY = "cases_probe_state";
 const HEALTH_KEY = "cases_probe_health";
 const MINUTE = 60_000;
-/** PostHog answers a share of minutes with 503 `clickhouse_at_capacity` or a
- * 504 execution-time limit even for this fifteen-minute read (6 of ~1,440
- * probes on 2026-10-21, every triggered sync fine). One such minute costs
+/** PostHog answers a share of minutes with 503 `clickhouse_at_capacity`, a
+ * 504 execution-time limit or a 500 "temporary problem" even for this
+ * fifteen-minute read (6 of ~1,440 probes on 2026-10-21, every triggered
+ * sync fine; `isPostHogBusy` says which answers count). One such minute costs
  * nothing - the next probe re-reads the same window - so it is retried once,
  * then skipped quietly; only this many busy minutes IN A ROW is an outage
  * worth a Slack alert. */
@@ -50,11 +52,12 @@ export async function GET(req: NextRequest) {
   try {
     const out = await probe(startedAt.getTime());
     const streak = await readBusyStreak(sb);
-    if (streak > 0) {
-      await writeBusyStreak(sb, 0, null);
-      if (streak >= BUSY_STREAK_ALERT && !out.triggered) {
-        await recordRun("cases_probe", { status: "ok", stats: { recoveredAfterBusyMinutes: streak, active: out.active } }, startedAt);
-      }
+    if (streak > 0) await writeBusyStreak(sb, 0, null);
+    // The first good probe after a recorded failure - a busy streak long
+    // enough to alert, or any other error - is recorded, so "recovered"
+    // posts at once. (A triggered sync records its own row below.)
+    if (!out.triggered && (streak >= BUSY_STREAK_ALERT || await lastRunFailed(sb))) {
+      await recordRun("cases_probe", { status: "ok", stats: { recovered: true, busyMinutes: streak, active: out.active } }, startedAt);
     }
     if (out.triggered) {
       const failed = out.results !== null && syncFailed(out.results);
@@ -82,13 +85,17 @@ export async function GET(req: NextRequest) {
   }
 }
 
-/** PostHog capacity / execution-time answers - transient on their side. */
-function isPostHogBusy(error: string): boolean {
-  return /PostHog query -> (429|50[234])\b/.test(error)
-    || /clickhouse_at_capacity|max execution time|too busy right now/i.test(error);
-}
-
 type Sb = ReturnType<typeof supabaseService>;
+
+/** Is the newest recorded `cases_probe` row a failure? Then this good probe
+ * has to be written down, or Slack goes on saying "failed" until the next
+ * new case happens to trigger a sync - which can be many hours. Best-effort:
+ * a failed read only delays the "recovered" line. */
+async function lastRunFailed(sb: Sb): Promise<boolean> {
+  const { data, error } = await sb.from("sync_runs").select("status").eq("kind", "cases_probe")
+    .in("status", ["ok", "error"]).order("started_at", { ascending: false }).limit(1).maybeSingle();
+  return !error && data?.status === "error";
+}
 
 async function readBusyStreak(sb: Sb): Promise<number> {
   const { data } = await must("cases probe health read",
