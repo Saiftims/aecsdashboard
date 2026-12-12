@@ -736,7 +736,7 @@ export async function syncCases() {
   const companyName = new Map<string, string | null>(
     (companies ?? []).map((c) => [c.hubspot_id, c.name]),
   );
-  const signupByCompany = new Map<string, { signedUpAt: string | null; subscribedAt: string | null; accountId: string }>();
+  const signupByCompany = new Map<string, { signedUpAt: string | null; subscribedAt: string | null; accountId: string | null }>();
   const recordSignup = (companyId: string, s: PostHogSignup) => {
     const prev = signupByCompany.get(companyId);
     const min = (a: string | null, b: string | null) =>
@@ -751,7 +751,7 @@ export async function syncCases() {
   for (const s of phSignups) {
     if (isTestCaseActor(s.email, s.accountId)) continue;
     stats.signups += 1;
-    let companyId: string | null = byAccount.get(s.accountId) ?? null;
+    let companyId: string | null = s.accountId ? (byAccount.get(s.accountId) ?? null) : null;
     if (!companyId) {
       const dom = emailDomain(s.email);
       companyId = companyForEmail(s.email);
@@ -796,11 +796,12 @@ export async function syncCases() {
     // a subscriber manually (billing_type/subscription) without PostHog ever
     // emitting subscription_created.
     const row: Record<string, unknown> = {
-      signup_account_id: s.accountId,
       updated_at: new Date().toISOString(),
     };
-    // Omit rather than null: a null would erase a signup date we already hold,
-    // the same way a failed association must never write null over a live link.
+    // Omit rather than null: a null would erase a signup date or account id we
+    // already hold, the same way a failed association must never write null over
+    // a live link.
+    if (s.accountId) row.signup_account_id = s.accountId;
     if (s.signedUpAt) row.signed_up_at = s.signedUpAt;
     if (s.subscribedAt) row.subscribed_at = s.subscribedAt;
     // Fatal: a dropped signup date silently removes the firm from "new firms".

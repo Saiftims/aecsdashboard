@@ -233,7 +233,7 @@ export interface PostHogIntake {
 }
 
 export interface PostHogSignup {
-  accountId: string;
+  accountId: string | null;
   email: string | null;
   signedUpAt: string | null;
   subscribedAt: string | null;
@@ -666,8 +666,9 @@ export class PostHogProvider {
     }));
   }
 
-  /** One row per account that reached the product, with first signup + first
-   * subscription timestamps. Anonymous (no group) rows are dropped.
+  /** One row per account (or per email when $group_0 was not yet attached) that
+   * reached the product, with first signup + first subscription timestamps.
+   * Truly anonymous rows (no group AND no email) are dropped.
    *
    * `signup_completed` alone MISSES most firms: an account created any other way
    * never fires it, and subscribes or accepts an invite instead. Every September
@@ -675,10 +676,16 @@ export class PostHogProvider {
    * Nelson & Crouse), so the funnel read zero signups in a month that sold five
    * plans. Signup is therefore the EARLIEST of any "this is a real account"
    * signal. `subscription_wizard_step_viewed` is deliberately not one of them -
-   * that is someone browsing the plans, not an account. */
+   * that is someone browsing the plans, not an account.
+   *
+   * Since late Oct 2026, `subscription_created` (and some `signup_completed`
+   * events) fire before PostHog calls `group()`, leaving `$group_0` NULL while
+   * `person.properties.email` IS set. A second query captures those by email
+   * with `accountId: null` so `syncCases` still maps them by domain or contact
+   * email instead of silently dropping every new firm signup. */
   async listSignups(sinceDays = 400): Promise<PostHogSignup[]> {
     const SIGNUP = SIGNUP_EVENTS.map((e) => `'${e}'`).join(",");
-    const hogql = `
+    const groupedHogql = `
       select
         properties.$group_0 as account_id,
         max(person.properties.email) as email,
@@ -690,13 +697,37 @@ export class PostHogProvider {
         and timestamp > now() - interval ${sinceDays} day
       group by properties.$group_0
       limit 5000`;
-    const rows = await this.query(hogql);
-    return rows.map((r) => ({
-      accountId: String(r[0]),
-      email: r[1] ? String(r[1]).toLowerCase() : null,
-      signedUpAt: safeIso(r[2] as string | null),
-      subscribedAt: safeIso(r[3] as string | null),
-    })).filter((s) => s.signedUpAt || s.subscribedAt);
+    const emailOnlyHogql = `
+      select
+        lower(person.properties.email) as email,
+        min(timestamp) as signed_up_at,
+        minIf(timestamp, event = 'subscription_created') as subscribed_at
+      from events
+      where event in (${SIGNUP})
+        and properties.$group_0 is null
+        and person.properties.email is not null
+        and person.properties.email != ''
+        and timestamp > now() - interval ${sinceDays} day
+      group by lower(person.properties.email)
+      limit 5000`;
+    const [grouped, emailOnly] = await Promise.all([
+      this.query(groupedHogql),
+      this.query(emailOnlyHogql),
+    ]);
+    return [
+      ...grouped.map((r) => ({
+        accountId: String(r[0]),
+        email: r[1] ? String(r[1]).toLowerCase() : null,
+        signedUpAt: safeIso(r[2] as string | null),
+        subscribedAt: safeIso(r[3] as string | null),
+      })),
+      ...emailOnly.map((r) => ({
+        accountId: null,
+        email: r[0] ? String(r[0]).toLowerCase() : null,
+        signedUpAt: safeIso(r[1] as string | null),
+        subscribedAt: safeIso(r[2] as string | null),
+      })),
+    ].filter((s) => s.signedUpAt || s.subscribedAt);
   }
 
   /** Distinct app users in PostHog with an email address (and name / phone

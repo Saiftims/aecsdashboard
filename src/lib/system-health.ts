@@ -161,12 +161,13 @@ export async function systemHealth(): Promise<SystemHealth> {
   ])).then((rs) => rs.flatMap((r) => (r.data ?? []) as Run[]));
 
   const [
-    runs, companies, { data: cases }, { data: stripeCustomers }, { data: subs }, { data: metaLeads },
+    runs, companies, firmMappings, { data: cases }, { data: stripeCustomers }, { data: subs }, { data: metaLeads },
     { data: deals }, { data: lastQuo }, { data: lastPay }, { data: lastSpend }, { data: lastDeal }, { data: lastActivity },
     { data: lastSignup }, { data: uiRows }, token, { data: caseInvoices }, { data: recentRuns },
   ] = await Promise.all([
     latestRunsByKind,
     selectAll<Co>("companies", "hubspot_id, name, domain, signed_up_at, first_case_at", "hubspot_id"),
+    selectAll<{ hubspot_company_id: string }>("firm_mapping", "hubspot_company_id", "sw_account_id"),
     sb.from("cases").select("case_id, sw_id, company_hubspot_id, submitted_date, source, creator_email, case_name, hubspot_note_id").order("submitted_date", { ascending: false }).limit(2000),
     sb.from("stripe_customers").select("customer_id, email, name, company_hubspot_id, is_internal"),
     sb.from("stripe_subscriptions").select("subscription_id, company_hubspot_id, status, is_internal, customer_id"),
@@ -329,10 +330,13 @@ export async function systemHealth(): Promise<SystemHealth> {
     "Set 'Demo Outcome' on the deal (Attended or No-show), or mark the meeting's outcome in HubSpot. To stop it recurring, have the host open the Read.ai connect link so their demos are recorded.",
     unjudged.map((d) => ({ id: d.hubspot_id, label: d.name ?? d.hubspot_id, detail: `demo ${(d.properties?.sw_demo_date ?? "").slice(0, 10)}` })), 1);
 
-  // Firms with a case or signup but no domain - their next case will drop.
-  const noDomain = companies.filter((c) => !c.domain && (c.first_case_at || c.signed_up_at));
-  mk("firm_no_domain", "Customer firms with no domain", "The account-id fallback is the email domain, so these firms' cases cannot be matched and silently drop.",
-    "Set `domain` on the HubSpot company.",
+  // Firms with a case or signup but neither a domain nor a firm_mapping row -
+  // their next case will drop. Personal-email firms (gmail/yahoo/aol) that
+  // carry an explicit firm_mapping row are already wired up and spared.
+  const mappedCompanies = new Set(firmMappings.map((m) => m.hubspot_company_id));
+  const noDomain = companies.filter((c) => !c.domain && !mappedCompanies.has(c.hubspot_id) && (c.first_case_at || c.signed_up_at));
+  mk("firm_no_domain", "Customer firms with no domain", "The account-id fallback is the email domain, so firms with neither a domain nor a firm_mapping row will drop their next case.",
+    "Set `domain` on the HubSpot company, or add a firm_mapping row for firms on personal email.",
     noDomain.map((c) => ({ id: c.hubspot_id, label: c.name ?? c.hubspot_id, detail: c.first_case_at ? `first case ${c.first_case_at.slice(0, 10)}` : `signed up ${c.signed_up_at?.slice(0, 10)}`, href: `/firms/${c.hubspot_id}` })), 1, 3);
 
   // Duplicate companies by domain.
