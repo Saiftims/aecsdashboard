@@ -191,6 +191,26 @@ export function listCalls(phoneNumberId: string, participant: string): Promise<Q
   return listByPair<QuoCall>("/v1/calls", phoneNumberId, participant);
 }
 
+export interface QuoContact {
+  id: string;
+  source?: string | null;
+  externalId?: string | null;
+  defaultFields?: {
+    firstName?: string | null;
+    lastName?: string | null;
+    company?: string | null;
+    emails?: { value?: string | null }[];
+    phoneNumbers?: { value?: string | null }[];
+  };
+}
+
+/** Walk the Quo contact book (50 per page, Quo's hard cap). Used by the
+ * contact reconciler to pick up manually added Quo contacts (`source !==
+ * "openphone-hubspot"`) that HubSpot does not have yet. */
+export function listQuoContacts(maxPages = 120): Promise<QuoContact[]> {
+  return paginate<QuoContact>("/v1/contacts", { pageSize: 50, maxPages });
+}
+
 export function listMessages(
   phoneNumberId: string, participant: string,
 ): Promise<QuoMessage[]> {

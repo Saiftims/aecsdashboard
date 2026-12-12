@@ -75,6 +75,7 @@ export interface MetaSheetRow {
   tab: "form" | "booking";
   name: string;
   email: string;
+  phone?: string;
   /** ISO timestamp, or null when the row's date cannot be read. */
   at: string | null;
 }
@@ -102,6 +103,9 @@ export async function loadMetaSheetRows(): Promise<MetaSheetRow[] | null> {
     };
     const [[fh, ...form], [bh, ...booking]] = await Promise.all([read(FORM_GID), read(BOOKING_GID)]);
     const col = (h: string[], name: string) => h.indexOf(name);
+    const phoneCol = (h: string[]) => h.findIndex((c) => /phone|text reminder/i.test(c));
+    const fPhone = phoneCol(fh);
+    const bPhone = phoneCol(bh);
     const out: MetaSheetRow[] = [];
     for (const r of form) {
       const raw = (r[col(fh, "Date Created")] ?? "").trim();
@@ -110,6 +114,7 @@ export async function loadMetaSheetRows(): Promise<MetaSheetRow[] | null> {
         tab: "form",
         name: (r[col(fh, "Name")] ?? "").trim(),
         email: (r[col(fh, "Email")] ?? "").trim().toLowerCase(),
+        phone: fPhone >= 0 ? (r[fPhone] ?? "").trim() : undefined,
         at: Number.isNaN(t) ? null : new Date(t).toISOString(),
       });
     }
@@ -119,6 +124,7 @@ export async function loadMetaSheetRows(): Promise<MetaSheetRow[] | null> {
         tab: "booking",
         name: (r[col(bh, "Invitee name")] ?? "").trim(),
         email: (r[col(bh, "Invitee email")] ?? "").trim().toLowerCase(),
+        phone: bPhone >= 0 ? (r[bPhone] ?? "").trim() : undefined,
         at: pacificToIso((r[col(bh, "Booked at (PT)")] ?? "").trim()),
       });
     }

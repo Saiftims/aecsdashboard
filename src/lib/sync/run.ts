@@ -16,11 +16,13 @@ import { syncStripe } from "@/lib/sync/stripe";
 import { syncMetaLeads, syncMetaSpend } from "@/lib/sync/meta";
 import { syncReadAi } from "@/lib/sync/readai";
 import { backfillPending, pollConnected } from "@/lib/sync/readai-backfill";
+import { syncReconcileContacts } from "@/lib/sync/reconcile-contacts";
 
 export type SyncKind =
   | "hubspot_incremental" | "hubspot_full" | "calendly" | "cases" | "rollup"
   | "quo" | "quo_full" | "quo_messages_full" | "stripe" | "meta" | "meta_full"
-  | "meta_spend" | "meta_spend_full" | "readai";
+  | "meta_spend" | "meta_spend_full" | "readai"
+  | "reconcile_contacts" | "reconcile_contacts_full";
 
 /** Kinds recorded in `sync_runs` that are not run by `runSync` itself. */
 export type RecordedKind = SyncKind | "cases_probe";
@@ -196,6 +198,9 @@ async function runKind(sb: Sb, kind: SyncKind): Promise<Record<string, unknown>>
     // after the poll so new calls are still stored and wait their turn.
     if (retry.reader_down) throw new Error(`Read.ai calls are not being read - the Claude request is rejected for every call: ${retry.reader_down}`);
     return { ...retry, poll, backfill };
+  }
+  if (kind === "reconcile_contacts" || kind === "reconcile_contacts_full") {
+    return syncReconcileContacts({ full: kind === "reconcile_contacts_full" });
   }
   throw new Error(`unknown sync kind ${kind satisfies never}`);
 }

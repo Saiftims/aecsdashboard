@@ -698,6 +698,29 @@ export class PostHogProvider {
       subscribedAt: safeIso(r[3] as string | null),
     })).filter((s) => s.signedUpAt || s.subscribedAt);
   }
+
+  /** Distinct app users in PostHog with an email address (and name / phone
+   * when PostHog recorded them). Used by the HubSpot contact reconciler to
+   * ensure real app users exist as contacts in HubSpot. */
+  async listPersonContacts(): Promise<{ email: string; name: string | null; phone: string | null }[]> {
+    const rows = await this.query(`
+      select
+        properties.email as email,
+        max(coalesce(properties.name, concat(coalesce(properties.first_name, ''), ' ', coalesce(properties.last_name, '')))) as name,
+        max(properties.phone) as phone
+      from persons
+      where properties.email is not null and properties.email != ''
+      group by properties.email
+      limit 5000
+    `);
+    return rows
+      .map((r) => ({
+        email: String(r[0] ?? "").trim().toLowerCase(),
+        name: r[1] ? String(r[1]).trim() || null : null,
+        phone: r[2] ? String(r[2]).trim() || null : null,
+      }))
+      .filter((p) => Boolean(p.email));
+  }
 }
 
 // HogQL minIf() returns epoch 0 (1970) when no matching event exists for the
