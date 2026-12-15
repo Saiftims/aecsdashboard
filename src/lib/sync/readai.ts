@@ -31,6 +31,13 @@ import {
   hsUpdateProperties, type HsObject, type HsPropertySpec,
 } from "@/lib/hubspot/client";
 import { SALES_STAGES } from "@/lib/hubspot/stages";
+import {
+  lookupSlackUserByEmail,
+  openDmChannel,
+  postBotMessages,
+  type SlackBlock,
+  type SlackMessagePayload,
+} from "@/lib/slack/client";
 
 // ---------------------------------------------------------------------------
 // Read.ai payload
@@ -763,6 +770,129 @@ async function slackLine(text: string) {
     .catch((e) => console.error("readai slack:", e instanceof Error ? e.message : e));
 }
 
+function escSlack(s: string): string {
+  return s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+}
+
+/** Collect every internal @silentwitness.ai email on the calendar invite / Read.ai
+ * participant list (plus meeting owner), deduped. */
+export function internalCallInvitees(
+  p: Pick<ReadAiPayload, "participants" | "owner">,
+  internalParticipants: ReadAiParticipant[],
+): string[] {
+  const emails = new Set<string>();
+  const add = (raw: string | null | undefined) => {
+    const em = (raw ?? "").trim().toLowerCase();
+    if (em && em.endsWith("@silentwitness.ai")) emails.add(em);
+  };
+  for (const part of internalParticipants) add(part.email);
+  for (const part of p.participants ?? []) add(part.email);
+  add(p.owner?.email);
+  return [...emails];
+}
+
+/** Build a structured Slack DM with the full Read.ai call notes for every
+ * internal rep invited to the call. */
+export function formatCallNotesDm(
+  p: ReadAiPayload,
+  x: Extraction,
+  links: { hubspotUrl?: string | null; dashboardUrl?: string | null; reportUrl?: string | null },
+  firmFallback?: string | null,
+): SlackMessagePayload {
+  const firm = x.firm_name ?? firmFallback ?? p.title ?? "Sales call";
+  const who = x.primary_contact
+    ? `${x.primary_contact.name}${x.primary_contact.role ? ` (${x.primary_contact.role})` : ""}`
+    : null;
+  const facts = [
+    x.case_management_system !== "unknown" ? `CMS: ${label(x.case_management_system)}` : null,
+    x.mva_cases_per_month != null ? `MVA/mo: ${x.mva_cases_per_month}` : null,
+    x.total_caseload != null ? `Total caseload: ${x.total_caseload}` : null,
+    x.plan_chosen ? `Chose: ${label(x.plan_chosen)}` : x.plan_discussed ? `Discussed: ${label(x.plan_discussed)}` : null,
+    x.intake_handled_by ? `Intake: ${label(x.intake_handled_by)}` : null,
+    x.intake_tools ? `Intake tools: ${x.intake_tools}` : null,
+  ].filter(Boolean) as string[];
+
+  const actionItems = (p.action_items ?? [])
+    .map((a) => (typeof a === "string" ? a : a?.text ?? "").trim())
+    .filter(Boolean)
+    .slice(0, 6);
+  const keyQuestions = (p.key_questions ?? [])
+    .map((q) => (typeof q === "string" ? q : q?.text ?? "").trim())
+    .filter(Boolean)
+    .slice(0, 5);
+
+  const blocks: SlackBlock[] = [
+    {
+      type: "header",
+      text: { type: "plain_text", text: `Call Notes — ${firm}`.slice(0, 150), emoji: true },
+    },
+    {
+      type: "section",
+      text: {
+        type: "mrkdwn",
+        text: [
+          p.title ? `*${escSlack(p.title)}*` : null,
+          who ? `With: ${escSlack(who)}` : null,
+          x.summary ? `\n*Summary*\n${escSlack(x.summary)}` : null,
+        ].filter(Boolean).join("\n").slice(0, 2900),
+      },
+    },
+  ];
+
+  const detailsLines: string[] = [];
+  if (facts.length) detailsLines.push(`*Captured in HubSpot*\n${facts.map((f) => `• ${escSlack(f)}`).join("\n")}`);
+  if (x.price_concerns) detailsLines.push(`*Objections / price concerns*\n• ${escSlack(x.price_concerns)}`);
+  if (x.next_step) detailsLines.push(`*Agreed next step*\n• ${escSlack(x.next_step)}`);
+  if (detailsLines.length) {
+    blocks.push({ type: "section", text: { type: "mrkdwn", text: detailsLines.join("\n\n").slice(0, 2900) } });
+  }
+
+  const followLines: string[] = [];
+  if (keyQuestions.length) {
+    followLines.push(`*Customer questions*\n${keyQuestions.map((q) => `• ${escSlack(q)}`).join("\n")}`);
+  }
+  if (actionItems.length) {
+    followLines.push(`*Action items*\n${actionItems.map((a) => `• ${escSlack(a)}`).join("\n")}`);
+  }
+  if (followLines.length) {
+    blocks.push({ type: "section", text: { type: "mrkdwn", text: followLines.join("\n\n").slice(0, 2900) } });
+  }
+
+  const linkBits: string[] = [];
+  if (links.hubspotUrl) linkBits.push(`<${links.hubspotUrl}|HubSpot>`);
+  if (links.dashboardUrl) linkBits.push(`<${links.dashboardUrl}|Dashboard>`);
+  if (links.reportUrl) linkBits.push(`<${links.reportUrl}|Full Read.ai report>`);
+  blocks.push({
+    type: "context",
+    elements: [{
+      type: "mrkdwn",
+      text: [
+        linkBits.join("  ·  "),
+        "Reply in this thread if you want me to draft a follow-up email or dig deeper on this firm.",
+      ].filter(Boolean).join("\n"),
+    }],
+  });
+
+  return { text: `Call Notes — ${firm}${x.next_step ? ` · Next: ${x.next_step}` : ""}`, blocks };
+}
+
+async function dmCallNotesToAttendees(
+  emails: string[],
+  payload: SlackMessagePayload,
+): Promise<void> {
+  if (!env.slackBotToken() || !emails.length) return;
+  for (const email of emails) {
+    try {
+      const user = await lookupSlackUserByEmail(email);
+      if (!user) continue;
+      const dmChannel = await openDmChannel(user.id);
+      await postBotMessages(dmChannel, [payload]);
+    } catch (e) {
+      console.error(`readai dm (${email}):`, e instanceof Error ? e.message : e);
+    }
+  }
+}
+
 /** Where a meeting came from: pushed by a Read.ai webhook, read while
  * walking a connected account's history, or read by the 10-minute poll of
  * connected accounts shortly after the call (treated as live, like a
@@ -856,6 +986,7 @@ export async function processMeeting(sessionId: string): Promise<Record<string, 
       const portal = env.hubspotPortalId();
       const link = r.deal ? `https://app.hubspot.com/contacts/${portal}/record/0-3/${r.deal.id}`
         : r.company ? `https://app.hubspot.com/contacts/${portal}/record/0-2/${r.company.id}` : p.report_url ?? "";
+      const dashboardUrl = r.company ? `https://gtm-dashboard-fawn.vercel.app/firms/${r.company.id}` : null;
       await slackLine([
         `:telephone_receiver: Call logged: *${x.firm_name ?? r.company?.properties.name ?? "unknown firm"}*`,
         x.primary_contact ? `${x.primary_contact.name}${x.primary_contact.role ? ` (${x.primary_contact.role})` : ""}` : null,
@@ -865,6 +996,16 @@ export async function processMeeting(sessionId: string): Promise<Record<string, 
         x.next_step ? `next: ${x.next_step}` : null,
         link ? `<${link}|HubSpot>` : null,
       ].filter(Boolean).join(" · "));
+
+      // DM structured call notes directly to every internal rep invited to the call.
+      const inviteeEmails = internalCallInvitees(p, split.internal);
+      const dmPayload = formatCallNotesDm(
+        p,
+        x,
+        { hubspotUrl: link || null, dashboardUrl, reportUrl: p.report_url ?? null },
+        r.company?.properties.name ?? null,
+      );
+      await dmCallNotesToAttendees(inviteeEmails, dmPayload);
     }
     return { status: "synced", firm: x.firm_name, company: r.company?.id, deal: r.deal?.id, contacts: r.contacts.length, created: { contacts: r.contactsCreated, company: r.companyCreated }, writes: w.writes, fields_new: w.acct.fields_new, fields_set: w.acct.fields_set, properties: propNotes };
   } catch (e) {

@@ -197,8 +197,12 @@ export function dedupeScheduledCalls(calls: ScheduledCall[]): ScheduledCall[] {
       if (!match.dealId && hs.dealId) match.dealId = hs.dealId;
       if (!match.joinUrl && hs.joinUrl) match.joinUrl = hs.joinUrl;
       for (const cid of hs.contactIds) if (!match.contactIds.includes(cid)) match.contactIds.push(cid);
-      for (const em of hs.hostEmails) if (!match.hostEmails.includes(em)) match.hostEmails.push(em);
-      for (const nm of hs.hostNames) if (!match.hostNames.includes(nm)) match.hostNames.push(nm);
+      hs.hostEmails.forEach((em, idx) => {
+        if (!match.hostEmails.includes(em)) {
+          match.hostEmails.push(em);
+          match.hostNames.push(hs.hostNames[idx] ?? em);
+        }
+      });
       for (const note of hs.bookingNotes) {
         if (note && !match.bookingNotes.includes(note)) match.bookingNotes.push(note);
       }

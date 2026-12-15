@@ -103,6 +103,7 @@ interface CalEvent {
   event_type?: string;
   location?: { join_url?: string; location?: string; type?: string };
   event_memberships?: { user?: string; user_email?: string; user_name?: string }[];
+  event_guests?: { email?: string }[];
 }
 
 interface CalInvitee {
@@ -156,18 +157,40 @@ async function fetchCalendlyCallsForDay(startIso: string, endIso: string): Promi
     const invPage = await calGet<{ collection: CalInvitee[] }>(`${ev.uri}/invitees`, { count: "100" });
     const invitees: ScheduledCall["invitees"] = [];
     const bookingNotes: string[] = [];
+    const hostEmails: string[] = [];
+    const hostNames: string[] = [];
+    const seenHosts = new Set<string>();
+    const addHost = (email: string | null | undefined, name?: string | null) => {
+      const em = normEmail(email);
+      if (!em || seenHosts.has(em)) return;
+      seenHosts.add(em);
+      hostEmails.push(em);
+      const fallback = em.split("@")[0].replace(/[._-]+/g, " ");
+      hostNames.push((name ?? "").trim() || fallback.charAt(0).toUpperCase() + fallback.slice(1));
+    };
+
+    for (const m of ev.event_memberships ?? []) {
+      if (m.user_email) addHost(m.user_email, m.user_name);
+    }
+    for (const g of ev.event_guests ?? []) {
+      const em = normEmail(g.email);
+      if (em && em.endsWith("@silentwitness.ai")) addHost(em);
+    }
     for (const inv of invPage.collection ?? []) {
       const email = normEmail(inv.email) || null;
       const name = (inv.name ?? "").trim() || null;
       const phone = (inv.text_reminder_number ?? "").trim() || null;
-      if (email || name) invitees.push({ name, email, phone });
+      if (email && email.endsWith("@silentwitness.ai")) {
+        addHost(email, name);
+      } else if (email || name) {
+        invitees.push({ name, email, phone });
+      }
       for (const qa of inv.questions_and_answers ?? []) {
         const q = (qa.question ?? "").trim();
         const a = (qa.answer ?? "").trim();
         if (q && a) bookingNotes.push(`${q}: ${a}`);
       }
     }
-    const hosts = (ev.event_memberships ?? []).filter((m) => m.user_email);
     out.push({
       id: `cal:${ev.uri.split("/").pop() ?? ev.uri}`,
       source: "calendly",
@@ -175,8 +198,8 @@ async function fetchCalendlyCallsForDay(startIso: string, endIso: string): Promi
       startTime: ev.start_time,
       endTime: ev.end_time ?? null,
       joinUrl: ev.location?.join_url ?? null,
-      hostEmails: hosts.map((h) => normEmail(h.user_email)).filter(Boolean),
-      hostNames: hosts.map((h) => (h.user_name ?? "").trim()).filter(Boolean),
+      hostEmails,
+      hostNames,
       invitees,
       bookingNotes,
       contactIds: [],
@@ -245,6 +268,7 @@ async function fetchHubSpotMeetingsForDay(
           "hs_meeting_outcome",
           "hs_meeting_location",
           "hubspot_owner_id",
+          "hs_attendee_owner_ids",
         ],
         sorts: [{ propertyName: "hs_meeting_start_time", direction: "ASCENDING" }],
         limit: 100,
@@ -277,15 +301,29 @@ async function fetchHubSpotMeetingsForDay(
     const endRaw = p.hs_meeting_end_time;
     const endIso = endRaw ? (/^\d+$/.test(endRaw) ? new Date(Number(endRaw)).toISOString() : new Date(endRaw).toISOString()) : null;
 
-    const owner = p.hubspot_owner_id ? ownersById.get(p.hubspot_owner_id) : undefined;
-    const hostEmail = owner?.email ? normEmail(owner.email) : "";
-    const hostName = ownerDisplayName(owner);
+    const hostEmails: string[] = [];
+    const hostNames: string[] = [];
+    const seenHosts = new Set<string>();
+    const addOwnerId = (oid: string | null | undefined) => {
+      const id = (oid ?? "").trim();
+      if (!id) return;
+      const o = ownersById.get(id);
+      const em = o?.email ? normEmail(o.email) : "";
+      if (!em || seenHosts.has(em)) return;
+      seenHosts.add(em);
+      hostEmails.push(em);
+      hostNames.push(ownerDisplayName(o) ?? em);
+    };
+    addOwnerId(p.hubspot_owner_id);
+    for (const rawId of (p.hs_attendee_owner_ids ?? "").split(/[;,\s]+/)) {
+      addOwnerId(rawId);
+    }
     const contactIds = cAssoc.map.get(m.id) ?? [];
     const companyId = (coAssoc.map.get(m.id) ?? [])[0] ?? null;
     const dealId = (dAssoc.map.get(m.id) ?? [])[0] ?? null;
 
     // Skip Saif's hiring interviews that might sit as bare meetings in HubSpot.
-    if (hostEmail && INTERVIEW_HOSTS.has(hostEmail) && !companyId && !dealId) continue;
+    if (hostEmails.length === 1 && INTERVIEW_HOSTS.has(hostEmails[0]) && !companyId && !dealId) continue;
 
     const loc = (p.hs_meeting_location ?? "").trim();
     const joinUrl = /^https?:\/\//i.test(loc) ? loc : null;
@@ -298,8 +336,8 @@ async function fetchHubSpotMeetingsForDay(
       startTime: startIso,
       endTime: endIso,
       joinUrl,
-      hostEmails: hostEmail ? [hostEmail] : [],
-      hostNames: hostName ? [hostName] : [],
+      hostEmails,
+      hostNames,
       invitees: [],
       bookingNotes: bodyText ? [bodyText] : [],
       contactIds,
@@ -589,7 +627,14 @@ function enrichAndDedupeCalls(
       const name = [ct.first_name, ct.last_name].filter(Boolean).join(" ").trim() || null;
       const email = normEmail(ct.email) || null;
       const phone = (ct.properties?.phone ?? ct.properties?.mobilephone ?? "").trim() || null;
-      if (email || name) hc.invitees.push({ name, email, phone });
+      if (email && email.endsWith("@silentwitness.ai")) {
+        if (!hc.hostEmails.includes(email)) {
+          hc.hostEmails.push(email);
+          hc.hostNames.push(name ?? email);
+        }
+      } else if (email || name) {
+        hc.invitees.push({ name, email, phone });
+      }
     }
   }
 

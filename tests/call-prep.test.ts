@@ -234,4 +234,38 @@ describe("1-hour-before-call reminder helpers", () => {
     expect(msgs[0].text).toContain("Call in ~1 hour: Doe Injury Law");
     expect(msgs[0].blocks?.length).toBeGreaterThan(4);
   });
+
+  it("merges extra internal calendar invitees 1:1 without misaligning host names", () => {
+    const cal = makeCall({
+      id: "cal:1",
+      source: "calendly",
+      hostEmails: ["chris@silentwitness.ai"],
+      hostNames: ["Chris Sanz"],
+      dealId: "d1",
+    });
+    const hs = makeCall({
+      id: "hs:1",
+      source: "hubspot",
+      hostEmails: ["chris@silentwitness.ai", "alex@silentwitness.ai", "saif@silentwitness.ai"],
+      hostNames: ["Chris", "Alex Q", "Saif"],
+      dealId: "d1",
+    });
+    const merged = dedupeScheduledCalls([cal, hs]);
+    expect(merged).toHaveLength(1);
+    expect(merged[0].hostEmails).toEqual([
+      "chris@silentwitness.ai",
+      "alex@silentwitness.ai",
+      "saif@silentwitness.ai",
+    ]);
+    expect(merged[0].hostNames).toEqual(["Chris Sanz", "Alex Q", "Saif"]);
+
+    const groups = groupCallsByRep([
+      { dossier: makeDossier({ call: merged[0] }), briefing: fallbackBriefing(makeDossier()), usedFallback: false },
+    ]);
+    expect(groups.map((g) => ({ email: g.email, name: g.name }))).toEqual([
+      { email: "alex@silentwitness.ai", name: "Alex Q" },
+      { email: "chris@silentwitness.ai", name: "Chris Sanz" },
+      { email: "saif@silentwitness.ai", name: "Saif" },
+    ]);
+  });
 });
