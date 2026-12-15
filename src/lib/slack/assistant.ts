@@ -16,6 +16,28 @@ import { normEmail, normPhone } from "@/lib/reconcile-contacts";
 import { selectAll, supabaseService } from "@/lib/supabase/server";
 import { runCallPrep } from "@/lib/sync/call-prep";
 import { pacificDateParts } from "@/lib/call-prep";
+import {
+  activityReport,
+  execOverview,
+  monthlyRevenueBreakdown,
+  retentionReport,
+} from "@/lib/queries";
+import { unitEconomicsSnapshot } from "@/lib/unit-economics";
+import { observedRetention, observedSurvival } from "@/lib/observed-churn";
+import { subscribersReport } from "@/lib/subscribers";
+import { financeSummary } from "@/lib/finance";
+import { marketingReport, type MarketingRange } from "@/lib/marketing";
+import { speedToLeadReport } from "@/lib/speed-to-lead";
+import { demosPerLeadReport } from "@/lib/demos-per-lead";
+import { leadsReport } from "@/lib/leads";
+import { systemHealth } from "@/lib/system-health";
+import { loadSettings, monthlyTargetsFor } from "@/lib/settings";
+
+function monthKeyFromIndex(idx: number): string {
+  const y = Math.floor(idx / 12);
+  const m = (idx % 12) + 1;
+  return `${y}-${String(m).padStart(2, "0")}`;
+}
 
 const DASHBOARD_BASE = "https://gtm-dashboard-fawn.vercel.app";
 const MAX_TOOL_ROUNDS = 8;
@@ -63,6 +85,41 @@ function stripHtml(raw: string | null | undefined): string {
 // ---------------------------------------------------------------------------
 const TOOLS = [
   { type: "web_search_20250305", name: "web_search", max_uses: 5 },
+  {
+    name: "get_gtm_dashboard",
+    description: "AUTHORITATIVE source for ALL Silent Witness GTM Dashboard numbers — uses the EXACT same calculation engine as https://gtm-dashboard-fawn.vercel.app. ALWAYS call this tool (NEVER sum raw subscriptions/cases yourself) for revenue MTD or any month, subscription vs transactional split, live MRR/ARR, monthly MQLs/demos/new firms/cases vs Option B & stretch targets, Blended CAC / Channel CAC / LTV / Payback / logo retention, AE/CS activity & speed-to-lead & demos-per-lead, Meta ad performance, executive Mercury cash/burn/runway/expenses, or dashboard system health.",
+    input_schema: {
+      type: "object",
+      properties: {
+        view: {
+          type: "string",
+          enum: [
+            "revenue",
+            "executive_summary",
+            "unit_economics",
+            "activity_and_funnel",
+            "marketing",
+            "finance",
+            "system_health",
+          ],
+          description: "Which GTM Dashboard section to read: 'revenue' (MTD & monthly Stripe gross + modelled revenue, sub vs trans, live MRR/ARR, per-firm breakdown), 'executive_summary' (all KPIs, monthly funnel & targets), 'unit_economics' (Blended CAC, Channel CAC, LTV, payback, cohorts, retention), 'activity_and_funnel' (7d rep touches, speed-to-lead, demos/qualified lead, 7d leads), 'marketing' (Meta ads spend/leads/CPL across both accounts), 'finance' (executives only: Mercury cash, normalized burn, runway, income statement & payee drills), 'system_health' (sync feeds, freshness, data traps, Meta token expiry).",
+        },
+        month: {
+          type: "string",
+          description: "Optional YYYY-MM month (e.g. '2026-12') for per-firm revenue breakdown, marketing month range, or finance expense drill.",
+        },
+        range: {
+          type: "string",
+          description: "Optional marketing window: '7d', '14d', '30d', '90d', 'all', or 'YYYY-MM' (default '30d').",
+        },
+        category: {
+          type: "string",
+          description: "Optional expense category substring when view='finance' to drill into payee-by-payee payments for a month (e.g. 'Contractors', 'Payroll', 'Chase card').",
+        },
+      },
+      required: ["view"],
+    },
+  },
   {
     name: "search_crm",
     description: "Search HubSpot companies (firms), contacts, and deals by firm name, person name, email, domain, phone, stage, or rep name. Start here when a rep asks about a specific firm, prospect, customer, or person.",
@@ -569,34 +626,28 @@ async function execGetCustomerBehavior(input: { view: string; days_back?: number
   const sinceIso = new Date(Date.now() - days * 86_400_000).toISOString();
 
   if (input.view === "subscribers") {
-    const [subsRes, cos] = await Promise.all([
-      sb.from("stripe_subscriptions")
-        .select("company_hubspot_id, customer_name, plan_name, status, billed_cents, amount_cents, current_period_end, cancel_at_period_end, is_internal")
-        .in("status", ["active", "trialing", "past_due"])
-        .order("current_period_end", { ascending: true }),
-      selectAll<CoRow>("companies", "hubspot_id, name, cases_lifetime, cases_30d, last_case_at, health_category", "hubspot_id"),
-    ]);
-    const coMap = new Map(cos.map((c) => [c.hubspot_id, c]));
-    const rows = ((subsRes.data ?? []) as { company_hubspot_id: string | null; customer_name: string | null; plan_name: string | null; status: string; billed_cents: number | null; amount_cents: number | null; current_period_end: string | null; cancel_at_period_end: boolean | null; is_internal: boolean | null }[])
-      .filter((s) => !s.is_internal)
-      .slice(0, limit)
-      .map((s) => {
-        const co = s.company_hubspot_id ? coMap.get(s.company_hubspot_id) : undefined;
-        return {
-          firm: co?.name ?? s.customer_name,
-          company_id: s.company_hubspot_id,
-          plan: s.plan_name,
-          status: s.status,
-          monthly_usd: Math.round(((s.billed_cents ?? s.amount_cents ?? 0) / 100)),
-          renews_at: s.current_period_end?.slice(0, 10) ?? null,
-          cancel_at_period_end: Boolean(s.cancel_at_period_end),
-          cases_30d: co?.cases_30d ?? 0,
-          cases_lifetime: co?.cases_lifetime ?? 0,
-          last_case_at: co?.last_case_at?.slice(0, 10) ?? null,
-          health: co?.health_category ?? null,
-        };
-      });
-    return { active_subscribers: rows };
+    const { rows, syncedAt } = await subscribersReport();
+    const sorted = [...rows].sort((a, b) => (a.daysToRenewal ?? 999) - (b.daysToRenewal ?? 999));
+    return {
+      synced_at: syncedAt,
+      total_live_subscribers: rows.length,
+      total_live_mrr_usd: Math.round(rows.reduce((s, r) => s + r.monthly, 0)),
+      active_subscribers: sorted.slice(0, limit).map((r) => ({
+        firm: r.firm,
+        company_id: r.companyId,
+        plan: r.plan,
+        status: r.status,
+        monthly_usd: Math.round(r.monthly),
+        renews_at: r.periodEnd?.slice(0, 10) ?? null,
+        days_to_renewal: r.daysToRenewal,
+        cases_this_period: r.casesThisPeriod,
+        included_cases: r.included,
+        cases_left: r.left,
+        cancel_at_period_end: r.cancelAtPeriodEnd,
+        source: r.source,
+        note: r.note,
+      })),
+    };
   }
 
   if (input.view === "recent_cases") {
@@ -738,9 +789,485 @@ async function execGetPipelineAndTasks(input: { view: string; owner_name_or_emai
   return { deals: byStage };
 }
 
-async function runTool(name: string, rawInput: Record<string, unknown>): Promise<unknown> {
+async function isExecutiveEmail(email: string | null | undefined): Promise<boolean> {
+  const em = normEmail(email);
+  if (!em) return false;
+  const sb = supabaseService();
+  const { data } = await sb
+    .from("app_users")
+    .select("role")
+    .ilike("email", em)
+    .maybeSingle();
+  return data?.role === "executive";
+}
+
+async function execGetGtmDashboard(
+  input: { view: string; month?: string; range?: string; category?: string },
+  askerEmail?: string | null,
+) {
+  const now = new Date();
+  const currentMonthKey = now.toISOString().slice(0, 7);
+  const targetMonth = input.month && /^\d{4}-\d{2}$/.test(input.month.trim())
+    ? input.month.trim()
+    : currentMonthKey;
+
+  if (input.view === "revenue") {
+    const [rev, settings, snap, cos] = await Promise.all([
+      monthlyRevenueBreakdown(),
+      loadSettings(),
+      unitEconomicsSnapshot(),
+      selectAll<CoRow>("companies", "hubspot_id, name", "hubspot_id"),
+    ]);
+    const coName = new Map(cos.map((c) => [c.hubspot_id, c.name ?? c.hubspot_id]));
+    const curRow = rev.rows.find((r) => r.key === currentMonthKey) ?? rev.rows[rev.rows.length - 1] ?? null;
+    const selRow = rev.rows.find((r) => r.key === targetMonth) ?? curRow;
+    const targets = monthlyTargetsFor(settings, currentMonthKey);
+    const dayOfMonth = now.getUTCDate();
+    const daysInMonth = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() + 1, 0)).getUTCDate();
+    const paceProjected = curRow && dayOfMonth > 0 ? Math.round((curRow.total / dayOfMonth) * daysInMonth) : null;
+    const firmsList = (rev.firms.get(targetMonth) ?? []).slice(0, 40).map((f) => ({
+      firm: f.companyId ? coName.get(f.companyId) ?? f.companyId : "(unmatched Stripe / no firm)",
+      company_id: f.companyId,
+      total_usd: Math.round(f.collected + f.modelled),
+      stripe_gross_usd: Math.round(f.collected),
+      modelled_usd: Math.round(f.modelled),
+      subscription_usd: Math.round(f.subscription),
+      transactional_usd: Math.round(f.transactional),
+    }));
+
+    return {
+      source: "GTM Dashboard canonical revenue engine (monthlyRevenueBreakdown + unitEconomicsSnapshot)",
+      definition: "GROSS Stripe charges in the month (refunds NOT deducted — e.g. free first months count as gross) + modelled remainder for non-Stripe firms (e.g. Chudacoff $500/mo flat). Exact match to Activity & Executive pages.",
+      as_of_utc: now.toISOString(),
+      current_month_mtd: curRow
+        ? {
+          month_key: curRow.key,
+          month_label: curRow.month,
+          total_usd: curRow.total,
+          subscription_usd: curRow.subscription,
+          transactional_usd: curRow.transactional,
+          stripe_gross_collected_usd: curRow.collected,
+          modelled_usd: curRow.modelled,
+          target_usd: targets.revenue,
+          stretch_target_usd: targets.stretch.revenue ?? null,
+          pct_of_target: targets.revenue > 0 ? Math.round((curRow.total / targets.revenue) * 100) : null,
+          day_of_month_utc: dayOfMonth,
+          days_in_month: daysInMonth,
+          linear_pace_projected_usd: paceProjected,
+        }
+        : null,
+      live_mrr: {
+        mrr_usd: Math.round(snap.liveMrr),
+        arr_run_rate_usd: Math.round(snap.liveMrr * 12),
+        active_subscribers: snap.activeSubscribers,
+        new_subscribers_this_month: snap.newSubscribers,
+        new_subscriber_mrr_this_month_usd: Math.round(snap.newSubscriberMrr),
+      },
+      monthly_revenue_history: rev.rows.map((r) => ({
+        month_key: r.key,
+        month: r.month,
+        total_usd: r.total,
+        subscription_usd: r.subscription,
+        transactional_usd: r.transactional,
+        stripe_gross_usd: r.collected,
+        modelled_usd: r.modelled,
+      })),
+      selected_month_breakdown: {
+        month_key: selRow?.key ?? targetMonth,
+        total_usd: selRow?.total ?? 0,
+        firms_count: (rev.firms.get(targetMonth) ?? []).length,
+        top_firms: firmsList,
+      },
+    };
+  }
+
+  if (input.view === "executive_summary") {
+    const [exec, ret, settings] = await Promise.all([
+      execOverview(),
+      retentionReport(),
+      loadSettings(),
+    ]);
+    const leads = await leadsReport(settings.dashboardTimezone);
+    const targets = monthlyTargetsFor(settings, currentMonthKey);
+    const thisMonthLabel = now.toLocaleString("en-US", { month: "short", year: "numeric", timeZone: "UTC" });
+    const findCur = <T extends { month: string }>(arr: T[]) => arr.find((x) => x.month === thisMonthLabel);
+    const curMql = findCur(ret.monthlyMqls);
+    const curDemosBooked = findCur(ret.monthlyDemosBooked);
+    const curDemosRun = findCur(ret.monthlyDemos);
+    const curNewFirms = findCur(ret.monthlyNewFirms);
+    const curCases = findCur(ret.monthlyCases);
+    const curRev = ret.monthlyRevenue.find((r) => r.key === currentMonthKey);
+    const upcomingThisMonth = ret.upcomingDemos.filter((d) => d.demoDate.startsWith(currentMonthKey)).length;
+
+    const byMonth = new Map<string, Record<string, unknown>>();
+    const touch = (m: string) => {
+      const row = byMonth.get(m) ?? { month: m };
+      byMonth.set(m, row);
+      return row;
+    };
+    for (const x of ret.monthlyMqls) touch(x.month).mqls = x.count;
+    for (const x of ret.monthlyDemosBooked) touch(x.month).demos_booked = x.count;
+    for (const x of ret.monthlyDemos) touch(x.month).demos_completed = x.count;
+    for (const x of ret.monthlyNewFirms) {
+      const r = touch(x.month);
+      r.new_firms = x.count;
+      r.new_firms_with_case = x.firstCase;
+      r.new_firms_signup_only = x.noCase;
+    }
+    for (const x of ret.monthlyCases) touch(x.month).cases = x.count;
+    for (const x of ret.monthlyRevenue) {
+      const r = touch(x.month);
+      r.revenue_usd = x.total;
+      r.subscription_usd = x.subscription;
+      r.transactional_usd = x.transactional;
+    }
+
+    return {
+      source: "GTM Dashboard Executive & Activity pages (execOverview + retentionReport)",
+      current_month_key: currentMonthKey,
+      current_month_vs_targets: {
+        mqls: { actual: curMql?.count ?? 0, target: targets.mqls, stretch: targets.stretch.mqls ?? null },
+        demos_booked: {
+          actual: curDemosBooked?.count ?? 0,
+          target: targets.demos,
+          stretch: targets.stretch.demos ?? null,
+          upcoming_rest_of_month: upcomingThisMonth,
+          demos_completed: curDemosRun?.count ?? 0,
+        },
+        new_firms: {
+          actual: curNewFirms?.count ?? 0,
+          with_case: curNewFirms?.firstCase ?? 0,
+          signup_only: curNewFirms?.noCase ?? 0,
+          target: targets.newFirms,
+          stretch: targets.stretch.newFirms ?? null,
+        },
+        cases: { actual: curCases?.count ?? 0, target: targets.cases, stretch: targets.stretch.cases ?? null },
+        revenue_usd: {
+          actual: curRev?.total ?? exec.kpis.estRevenueThisMonth,
+          subscription: curRev?.subscription ?? null,
+          transactional: curRev?.transactional ?? null,
+          stripe_gross: curRev?.collected ?? exec.kpis.actualRevenueThisMonth,
+          modelled: curRev?.modelled ?? exec.kpis.modelledRevenueThisMonth,
+          target: targets.revenue,
+          stretch: targets.stretch.revenue ?? null,
+        },
+      },
+      kpis: {
+        new_leads_7d: leads.ok ? leads.leads.length : exec.kpis.newLeads7d,
+        new_mqls_30d: exec.kpis.newMqls30d,
+        median_speed_to_lead_hours: exec.kpis.medianSpeedToLeadHours,
+        contact_rate_pct: exec.kpis.contactRate,
+        demo_booking_rate_pct: exec.kpis.demoBookingRate,
+        demo_completion_rate_pct: exec.kpis.demoCompletionRate,
+        qualified_open: exec.kpis.qualifiedOpen,
+        first_case_committed: exec.kpis.firstCaseCommitted,
+        pipeline_value_est_usd: Math.round(exec.kpis.pipelineValue),
+        live_mrr_usd: Math.round(exec.kpis.mrr),
+        subscription_firms: exec.kpis.subscriptionFirms,
+        total_customer_firms: exec.kpis.totalCustomerFirms,
+        activated_firms: exec.kpis.activatedFirms,
+        total_lifetime_cases: exec.kpis.totalCases,
+        cases_this_month: exec.kpis.casesThisMonth,
+        cases_per_firm: exec.kpis.casesPerFirm,
+        avg_cases_per_active_firm_30d: exec.kpis.avgCasesPerActiveFirm,
+        account_health: {
+          healthy: exec.kpis.healthyAccounts,
+          active_below_target: exec.kpis.activeBelowTarget,
+          at_risk: exec.kpis.atRiskAccounts,
+          churned: exec.kpis.churnedAccounts,
+          awaiting_first_case: exec.kpis.awaitingFirstCase,
+        },
+      },
+      monthly_trends: [...byMonth.values()],
+      dashboard_links: {
+        executive: `${DASHBOARD_BASE}/`,
+        activity: `${DASHBOARD_BASE}/activity`,
+      },
+    };
+  }
+
+  if (input.view === "unit_economics") {
+    const [snap, ret] = await Promise.all([unitEconomicsSnapshot(), retentionReport()]);
+    const obs = observedRetention(ret.cohorts);
+    const horizon = 36;
+    const survival = obs ? observedSurvival(obs, horizon) : Array<number>(horizon).fill(1);
+    const paidSources = new Set(["meta", "website"]); // default 'likely' attribution on Activity page
+    const margin = snap.grossMargin;
+
+    const calc = (spend: number, agency: number, team: number, custs: typeof snap.customers) => {
+      const paying = custs.filter((x) => x.kind !== "signup");
+      const paid = paying.filter((x) => paidSources.has(x.source)).length;
+      const n = paying.length;
+      const blendedCac = n > 0 ? (spend + agency + team) / n : null;
+      const channelCac = paid > 0 ? (spend + agency) / paid : null;
+      const avgMonthly = n > 0 ? paying.reduce((a, x) => a + x.monthly, 0) / n : 0;
+      const netMarginMo = avgMonthly * margin;
+      const ltv36 = survival.reduce((a, s) => a + s * netMarginMo, 0);
+      let paybackMo: number | null = null;
+      if (blendedCac !== null && netMarginMo > 0) {
+        let cum = 0;
+        for (let m = 0; m < survival.length; m++) {
+          const earn = netMarginMo * survival[m];
+          if (earn <= 0) break;
+          if (cum + earn >= blendedCac) {
+            paybackMo = Math.round((m + (blendedCac - cum) / earn) * 10) / 10;
+            break;
+          }
+          cum += earn;
+        }
+      }
+      return {
+        firms_started: custs.length,
+        paying_firms: n,
+        paid_sourced_paying: paid,
+        meta_spend_usd: Math.round(spend),
+        flytech_retainer_usd: Math.round(agency),
+        sales_cs_salaries_usd: Math.round(team),
+        blended_cac_usd: blendedCac !== null ? Math.round(blendedCac) : null,
+        channel_cac_meta_flytech_usd: channelCac !== null ? Math.round(channelCac) : null,
+        avg_monthly_rev_usd: Math.round(avgMonthly),
+        net_margin_mo_usd: Math.round(netMarginMo),
+        ltv_36m_usd: Math.round(ltv36),
+        ltv_to_cac: blendedCac && blendedCac > 0 ? Math.round((ltv36 / blendedCac) * 10) / 10 : null,
+        payback_months: paybackMo,
+      };
+    };
+
+    const firstMonth = snap.months[0]?.month ?? "2026-07";
+    const startedEra = snap.customers.filter((x) => x.arrivedAt >= `${firstMonth}-01`);
+    const cohorts = snap.months.map((m) => ({
+      month: m.month,
+      ...calc(m.spend, m.agencyCost, m.teamCost, snap.customers.filter((x) => x.arrivedAt.startsWith(m.month))),
+    }));
+    const totalSpend = snap.months.reduce((a, m) => a + m.spend, 0);
+    const totalAgency = snap.months.reduce((a, m) => a + m.agencyCost, 0);
+    const totalTeam = snap.months.reduce((a, m) => a + m.teamCost, 0);
+
+    return {
+      source: "GTM Dashboard Unit Economics (started-month default basis, blended CAC, 36-mo observed-retention LTV)",
+      live_mrr_usd: Math.round(snap.liveMrr),
+      active_subscribers: snap.activeSubscribers,
+      gross_margin_pct: Math.round(margin * 100),
+      all_months_summary: calc(totalSpend, totalAgency, totalTeam, startedEra),
+      observed_subscription_retention: obs
+        ? {
+          firms_measured: obs.firms,
+          average_pct_by_month: obs.average,
+          plateau_pct: obs.plateau,
+          cohorts: obs.cohorts,
+        }
+        : null,
+      by_month_started: cohorts,
+    };
+  }
+
+  if (input.view === "activity_and_funnel") {
+    const [act, speed, perLead, settings] = await Promise.all([
+      activityReport(null),
+      speedToLeadReport(7),
+      demosPerLeadReport(),
+      loadSettings(),
+    ]);
+    const leads = await leadsReport(settings.dashboardTimezone);
+    return {
+      source: "GTM Dashboard Activity page (last 7 days + 8-week demos/qualified lead)",
+      activity_7d: {
+        totals: act.activityTotals,
+        ae_daily_target: settings.aeDailyActivityTarget,
+        cs_daily_target: settings.csDailyActivityTarget,
+        cases_this_week: act.casesThisWeek,
+        new_customers_this_week: act.newCustomers,
+        deals_won_this_week: act.dealsWon,
+        revenue_7d_usd: Math.round(act.revenue),
+        revenue_7d_collected_usd: Math.round(act.revenueCollected),
+        funnel: act.funnel,
+      },
+      speed_to_lead_7d: {
+        total_leads: speed.total,
+        touched: speed.touched,
+        untouched: speed.untouched.count,
+        median_hours: speed.medianHours,
+        within_1h_pct: speed.within.h1,
+        within_3h_pct: speed.within.h3,
+        oldest_untouched_hours: speed.untouched.oldestHours,
+        by_rep: speed.byRep,
+      },
+      demos_per_qualified_lead_8w: {
+        trailing_weeks: perLead.trailing.weeks,
+        trailing_qualified: perLead.trailing.qualified,
+        trailing_booked: perLead.trailing.booked,
+        trailing_rate_pct: perLead.trailing.rate,
+        weeks: perLead.weeks.map((w) => ({
+          week_start: w.weekStart,
+          qualified_leads: w.qualified,
+          booked_demos: w.booked,
+          rate_pct: w.rate,
+          booked_by_ae: w.bookedByAe,
+          self_serve: w.selfServe,
+          ae_total_demos_that_week: w.aeDemos,
+        })),
+      },
+      new_leads_7d: leads.ok
+        ? {
+          total: leads.leads.length,
+          by_source: leads.leads.reduce<Record<string, number>>((acc, l) => {
+            acc[l.source] = (acc[l.source] ?? 0) + 1;
+            return acc;
+          }, {}),
+        }
+        : { ok: false },
+    };
+  }
+
+  if (input.view === "marketing") {
+    const range = (input.month && /^\d{4}-\d{2}$/.test(input.month.trim())
+      ? input.month.trim()
+      : input.range?.trim() || "30d") as MarketingRange;
+    const m = await marketingReport(range);
+    const byCampaign = new Map<string, { campaign: string; account_id: string; spend: number; leads: number; impressions: number; clicks: number; active_ads: number }>();
+    for (const a of m.ads) {
+      const key = `${a.accountId}:${a.campaign}`;
+      const cur = byCampaign.get(key) ?? {
+        campaign: a.campaign,
+        account_id: a.accountId,
+        spend: 0,
+        leads: 0,
+        impressions: 0,
+        clicks: 0,
+        active_ads: 0,
+      };
+      cur.spend += a.spend;
+      cur.leads += a.leads;
+      cur.impressions += a.impressions;
+      cur.clicks += a.clicks;
+      if (a.effectiveStatus === "ACTIVE") cur.active_ads += 1;
+      byCampaign.set(key, cur);
+    }
+    const topAds = [...m.ads]
+      .sort((a, b) => b.spend - a.spend)
+      .slice(0, 15)
+      .map((a) => ({
+        name: a.name,
+        account_id: a.accountId,
+        campaign: a.campaign,
+        adset: a.adset,
+        status: a.effectiveStatus,
+        spend_usd: Math.round(a.spend * 100) / 100,
+        leads: a.leads,
+        cpl_usd: a.cpl !== null ? Math.round(a.cpl * 100) / 100 : null,
+        ctr_pct: a.ctr !== null ? Math.round(a.ctr * 100) / 100 : null,
+        cpm_usd: a.cpm !== null ? Math.round(a.cpm * 100) / 100 : null,
+      }));
+    return {
+      source: "GTM Dashboard Marketing page (both Meta accounts: FlyTech act_993053423296349 + SW In-House act_28858447950500592)",
+      window: m.rangeLabel,
+      since: m.since,
+      until: m.until,
+      totals: {
+        spend_usd: Math.round(m.totals.spend * 100) / 100,
+        leads: m.totals.leads,
+        cpl_usd: m.totals.leads > 0 ? Math.round((m.totals.spend / m.totals.leads) * 100) / 100 : null,
+        impressions: m.totals.impressions,
+        clicks: m.totals.clicks,
+        delivering_ads: m.totals.delivering,
+      },
+      by_campaign: [...byCampaign.values()].map((c) => ({
+        ...c,
+        spend_usd: Math.round(c.spend * 100) / 100,
+        cpl_usd: c.leads > 0 ? Math.round((c.spend / c.leads) * 100) / 100 : null,
+      })),
+      top_ads_by_spend: topAds,
+    };
+  }
+
+  if (input.view === "finance") {
+    if (!(await isExecutiveEmail(askerEmail))) {
+      return {
+        restricted: true,
+        note: "Mercury bank balance, payroll, burn, and runway are restricted to executives (matching the GTM Dashboard Executive page). For company revenue and MRR, call get_gtm_dashboard with view='revenue'.",
+      };
+    }
+    const settings = await loadSettings();
+    const fin = await financeSummary({
+      burnBasisMonth: settings.burnBasisMonth,
+      burnMethod: settings.burnMethod,
+      excludedPayees: settings.burnExcludedPayees,
+    });
+    if (fin.status !== "ok") return { status: fin.status, error: fin.status === "error" ? fin.message : "Mercury not configured" };
+    const s = fin.summary;
+    const catFilter = (input.category ?? "").trim().toLowerCase();
+    const monthDrills = (input.month || catFilter)
+      ? s.months
+        .filter((m) => !input.month || monthKeyFromIndex(m.index) === targetMonth)
+        .map((m) => {
+          const matchedCats = Object.entries(m.payments)
+            .filter(([cat]) => !catFilter || cat.toLowerCase().includes(catFilter));
+          return {
+            month_key: monthKeyFromIndex(m.index),
+            label: m.label,
+            categories: Object.fromEntries(
+              matchedCats.map(([cat, txns]) => [
+                cat,
+                txns.slice(0, 25).map((t) => ({ date: t.at.slice(0, 10), payee: t.payee, amount_usd: Math.round(t.amount), memo: t.memo })),
+              ]),
+            ),
+          };
+        })
+      : undefined;
+
+    return {
+      source: "GTM Dashboard Executive Finance (Mercury bank + Stripe gross revenue + Meta ads)",
+      cash_total_usd: Math.round(s.cash),
+      accounts: s.accounts.map((a) => ({ name: a.name, balance_usd: Math.round(a.balance) })),
+      burn_mode: s.burnMode,
+      burn_basis: s.burnBasis,
+      excluded_payees: settings.burnExcludedPayees,
+      gross_burn_usd: s.grossBurn !== null ? Math.round(s.grossBurn) : null,
+      net_burn_usd: s.netBurn !== null ? Math.round(s.netBurn) : null,
+      runway_months: s.runwayMonths !== null ? Math.round(s.runwayMonths * 10) / 10 : null,
+      cash_out: s.cashOut,
+      current_month_gross_burn_usd: s.currentMonthGrossBurn !== null ? Math.round(s.currentMonthGrossBurn) : null,
+      three_mo_avg_gross_burn_usd: s.averageGrossBurn !== null ? Math.round(s.averageGrossBurn) : null,
+      income_statement_by_month: s.months.map((m) => ({
+        month_key: monthKeyFromIndex(m.index),
+        label: m.label,
+        partial: m.partial,
+        revenue_stripe_gross_usd: m.revenue !== null ? Math.round(m.revenue) : null,
+        refunded_not_deducted_usd: m.refunded !== null ? Math.round(m.refunded) : null,
+        expenses_usd: Math.round(m.expenses),
+        net_income_usd: m.netIncome !== null ? Math.round(m.netIncome) : null,
+        closing_cash_usd: Math.round(m.closingCash),
+        by_category_usd: Object.fromEntries(Object.entries(m.byCategory).map(([k, v]) => [k, Math.round(v)])),
+      })),
+      ...(monthDrills ? { category_payment_drills: monthDrills } : {}),
+    };
+  }
+
+  // system_health
+  const h = await systemHealth();
+  return {
+    source: "GTM Dashboard /health",
+    overall: h.level,
+    problems: h.problems,
+    feeds: h.feeds.map((f) => ({ name: f.label, level: f.level, last_ok: f.lastOkAt, age_min: f.ageMin, error: f.lastError })),
+    watermarks: h.watermarks.map((w) => ({ name: w.label, level: w.level, latest: w.latest, age_hours: w.ageHours, note: w.note })),
+    tokens: h.tokens,
+    active_traps: h.checks.filter((c) => c.level !== "ok").map((c) => ({ name: c.label, level: c.level, count: c.count, why: c.why, fix: c.fix })),
+  };
+}
+
+async function runTool(
+  name: string,
+  rawInput: Record<string, unknown>,
+  askerEmail?: string | null,
+): Promise<unknown> {
   try {
     switch (name) {
+      case "get_gtm_dashboard":
+        return await execGetGtmDashboard(
+          rawInput as { view: string; month?: string; range?: string; category?: string },
+          askerEmail,
+        );
       case "search_crm":
         return await execSearchCrm(rawInput as { query?: string; limit?: number });
       case "get_firm_dossier":
@@ -771,15 +1298,20 @@ async function runTool(name: string, rawInput: Record<string, unknown>): Promise
 // Autonomous multi-step Claude agent loop
 // ---------------------------------------------------------------------------
 function assistantSystemPrompt(): string {
-  return `You are Silent Witness's internal AI GTM & Sales/CS Agent in Slack. You help reps (Chris, Alex, Nick, Saif, Rami) prepare for calls, research prospects, inspect HubSpot CRM data, review customer behavior/usage, surface objections & customer questions from Read.ai calls, and track follow-ups.
+  return `You are Silent Witness's internal AI GTM & Sales/CS Agent in Slack. You have direct access to the exact same calculation engine as the GTM Dashboard (https://gtm-dashboard-fawn.vercel.app), plus HubSpot CRM, Read.ai, Quo, Stripe, PostHog, Calendly, Meta Ads, Mercury Finance (for executives), and live web search.
 
 Context on Silent Witness:
 - AI motor vehicle accident (MVA) case analysis & biomechanics/reconstruction for personal-injury law firms.
 - Plans: Solo ($300/mo, 2 cases), Boutique ($500–700/mo, 5 cases), Growth ($1,000/mo, 10 cases), Custom, plus $250/case transactional and $1,500 expert sign-off.
+- Key GTM definitions (NEVER contradict these):
+  • Revenue = GROSS Stripe charges in the month (refunds NOT deducted) + modelled remainder for non-Stripe firms (e.g. Chudacoff $500/mo). Split into Subscription vs Transactional.
+  • MRR = live active plan value (billed price, not list), NOT this month's collected cash.
+  • New firms = first app signup OR first case, whichever came first.
+  • Demos booked = sw_demo_booked_at; Demos run = sw_demo_completed=true (evidence-backed).
 - Today (America/Los_Angeles): ${pacificDateParts(new Date()).day}.
 
 How to operate:
-- ALWAYS use your tools to pull live facts before answering — never guess CRM data, deal stages, call history, case counts, or subscription plans.
+- ALWAYS call \`get_gtm_dashboard\` for ANY question about revenue (MTD or historical), MRR/ARR, monthly targets, MQLs, demos, new firms, case volume, CAC/LTV/payback/retention, rep activity, speed-to-lead, demos per qualified lead, Meta ad spend/CPL, cash/burn/runway/expenses, or dashboard health. NEVER try to estimate or manually sum revenue/MRR from partial rows in \`get_customer_behavior\` or HubSpot deals.
 - When asked about a specific firm or person, call \`search_crm\` first, then \`get_firm_dossier\` to get the full 360-degree record (Read.ai calls, live emails, Quo calls/SMS, tasks, cases, Stripe plan).
 - When asked to research a firm/attorney or when CRM info is thin, proactively use \`web_search\` so you bring real outside context (firm size, practice focus, verdicts, key partners).
 - Format replies cleanly for Slack mrkdwn: use *bold* (single asterisks, NOT **double**), bullet lists (•), and clickable Slack links (<url|label>). Keep answers tight, high-signal, and directly actionable.
@@ -868,7 +1400,7 @@ export async function runSlackAssistant(input: AssistantInput): Promise<Assistan
     const toolResults = await Promise.all(
       clientToolUses.map(async (tu) => {
         toolsUsed.push(tu.name);
-        const result = await runTool(tu.name, tu.input ?? {});
+        const result = await runTool(tu.name, tu.input ?? {}, input.askerEmail);
         // Keep tool payload bounded so large dossiers never blow context.
         const serialized = JSON.stringify(result).slice(0, 28_000);
         return {
