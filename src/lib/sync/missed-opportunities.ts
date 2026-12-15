@@ -1,22 +1,36 @@
 import { isOutreach } from "@/lib/activity-channels";
+import { formatDayLabel } from "@/lib/call-prep";
 import { env } from "@/lib/env";
 import { hsRequest, type HsObject } from "@/lib/hubspot/client";
 import {
   detectMissedOpportunities,
+  formatDailyMissedOpportunitiesDm,
+  groupMissedByRep,
+  MISSED_OPPS_DEFAULT_RECIPIENTS,
+  parseQuoSmsDirection,
+  shouldRunMissedOpportunities,
   type MissedCompany,
   type MissedContact,
   type MissedDeal,
   type MissedEmail,
   type MissedOpportunitiesReport,
+  type MissedOpportunityCategory,
   type MissedOwner,
   type MissedReadAiCall,
   type MissedSms,
   type MissedTask,
   type MissedTouch,
 } from "@/lib/missed-opportunities";
-import { selectAll, supabaseService } from "@/lib/supabase/server";
+import {
+  lookupSlackUserByEmail,
+  openDmChannel,
+  postBotMessages,
+  type SlackMessagePayload,
+} from "@/lib/slack/client";
+import { must, selectAll, supabaseService } from "@/lib/supabase/server";
 
 const DASHBOARD_BASE = "https://gtm-dashboard-fawn.vercel.app";
+const SETTING_KEY = "missed_opps_last_sent_day";
 
 function stripHtml(raw: string | null | undefined): string {
   return (raw ?? "")
@@ -263,11 +277,10 @@ export async function collectMissedOpportunities(
     .map((m) => {
       const ts = parseMs(m.created_at);
       if (!ts || !m.participant) return null;
-      const dir = (m.direction ?? "").toLowerCase().includes("in") ? "inbound" : "outbound";
       return {
         id: m.message_id,
         ts,
-        direction: dir as "inbound" | "outbound",
+        direction: parseQuoSmsDirection(m.direction),
         phone: m.participant,
         body: (m.body ?? "").replace(/\s+/g, " ").trim(),
       };
@@ -328,4 +341,186 @@ export async function collectMissedOpportunities(
     readaiCalls,
     scheduledEntityKeys: opts.scheduledEntityKeys,
   });
+}
+
+// ---------------------------------------------------------------------------
+// Daily 7:00 AM PT direct-message runner for Alex & Chris
+// ---------------------------------------------------------------------------
+export interface DailyMissedDmOptions {
+  dryRun?: boolean;
+  force?: boolean;
+  /** Override recipients (defaults to Alex & Chris). */
+  recipients?: string[];
+}
+
+export interface DailyMissedDmResult {
+  skipped?: string;
+  day: string;
+  dryRun: boolean;
+  totalTeamFlagged: number;
+  counts: Record<MissedOpportunityCategory, number>;
+  delivery: {
+    botConfigured: boolean;
+    dms: {
+      rep: string;
+      email: string;
+      flagged: number;
+      sent: boolean;
+      note?: string;
+    }[];
+  };
+  preview?: {
+    repDms: {
+      email: string;
+      name: string;
+      flagged: number;
+      counts: Record<MissedOpportunityCategory, number>;
+      topItems: {
+        category: MissedOpportunityCategory;
+        firmOrName: string;
+        contactName: string | null;
+        waitingLabel: string;
+        summary: string;
+        recommendedAction: string;
+        hubspotUrl: string | null;
+      }[];
+      messages: SlackMessagePayload[];
+    }[];
+  };
+}
+
+export async function runDailyMissedOpportunitiesDm(
+  opts: DailyMissedDmOptions = {},
+): Promise<DailyMissedDmResult> {
+  const sb = supabaseService();
+  const now = new Date();
+  const dryRun = Boolean(opts.dryRun);
+  const force = Boolean(opts.force);
+
+  const { data: settingRow } = await sb.from("settings").select("value").eq("key", SETTING_KEY).maybeSingle();
+  const lastSentDay = typeof settingRow?.value === "string" ? settingRow.value : null;
+
+  const decision = shouldRunMissedOpportunities(now, lastSentDay);
+  const day = decision.day;
+
+  if (!dryRun && !force && !decision.run) {
+    return {
+      skipped: decision.reason,
+      day,
+      dryRun,
+      totalTeamFlagged: 0,
+      counts: { unanswered_email: 0, no_show_unfollowed: 0, cold_lead: 0, needs_attention: 0 },
+      delivery: { botConfigured: Boolean(env.slackBotToken()), dms: [] },
+    };
+  }
+
+  const recipientEmails = (opts.recipients && opts.recipients.length
+    ? opts.recipients
+    : [...MISSED_OPPS_DEFAULT_RECIPIENTS]
+  )
+    .map((e) => e.trim().toLowerCase())
+    .filter((e) => e.includes("@"));
+
+  const [report, ownersRes] = await Promise.all([
+    collectMissedOpportunities({ now }),
+    sb.from("crm_owners").select("owner_id, email, first_name, last_name"),
+  ]);
+
+  const ownerNameByEmail = new Map<string, string>();
+  for (const o of (ownersRes.data ?? []) as { email: string | null; first_name: string | null; last_name: string | null }[]) {
+    const em = (o.email ?? "").trim().toLowerCase();
+    if (!em) continue;
+    const nm = [o.first_name, o.last_name].filter(Boolean).join(" ").trim();
+    if (nm) ownerNameByEmail.set(em, nm);
+  }
+
+  const byRep = groupMissedByRep(report);
+  const dayLabel = formatDayLabel(day);
+  const botConfigured = Boolean(env.slackBotToken());
+
+  const targets = recipientEmails.map((email) => {
+    const items = byRep.get(email) ?? [];
+    const fallbackName = email.split("@")[0];
+    const name = ownerNameByEmail.get(email) ?? (fallbackName.charAt(0).toUpperCase() + fallbackName.slice(1));
+    const counts: Record<MissedOpportunityCategory, number> = {
+      unanswered_email: 0,
+      no_show_unfollowed: 0,
+      cold_lead: 0,
+      needs_attention: 0,
+    };
+    for (const it of items) counts[it.category]++;
+    return {
+      email,
+      name,
+      items,
+      counts,
+      messages: formatDailyMissedOpportunitiesDm(dayLabel, name, items),
+    };
+  });
+
+  const delivery: DailyMissedDmResult["delivery"] = { botConfigured, dms: [] };
+
+  if (!dryRun) {
+    for (const t of targets) {
+      if (!botConfigured) {
+        delivery.dms.push({ rep: t.name, email: t.email, flagged: t.items.length, sent: false, note: "SLACK_BOT_TOKEN not set" });
+        continue;
+      }
+      try {
+        const user = await lookupSlackUserByEmail(t.email);
+        if (!user) {
+          delivery.dms.push({ rep: t.name, email: t.email, flagged: t.items.length, sent: false, note: "Slack user not found for email" });
+          continue;
+        }
+        const dmChannel = await openDmChannel(user.id);
+        await postBotMessages(dmChannel, t.messages);
+        delivery.dms.push({ rep: t.name, email: t.email, flagged: t.items.length, sent: true });
+      } catch (e) {
+        delivery.dms.push({
+          rep: t.name,
+          email: t.email,
+          flagged: t.items.length,
+          sent: false,
+          note: e instanceof Error ? e.message : String(e),
+        });
+      }
+    }
+
+    if (delivery.dms.some((d) => d.sent) && !opts.recipients?.length) {
+      await must("settings missed_opps_last_sent_day", sb.from("settings").upsert(
+        { key: SETTING_KEY, value: day, updated_at: now.toISOString() },
+        { onConflict: "key" },
+      ));
+    }
+  }
+
+  return {
+    day,
+    dryRun,
+    totalTeamFlagged: report.total,
+    counts: report.counts,
+    delivery,
+    ...(dryRun
+      ? {
+        preview: {
+          repDms: targets.map((t) => ({
+            email: t.email,
+            name: t.name,
+            flagged: t.items.length,
+            counts: t.counts,
+            topItems: t.items.slice(0, 12).map((i) => ({
+              category: i.category,
+              firmOrName: i.firmOrName,
+              contactName: i.contactName,
+              waitingLabel: i.waitingLabel,
+              summary: i.summary,
+              recommendedAction: i.recommendedAction,
+              hubspotUrl: i.hubspotUrl,
+            })),
+            messages: t.messages,
+          })),
+        },
+      }
+      : {}),
+  };
 }

@@ -2,10 +2,14 @@ import { describe, it, expect } from "vitest";
 import { SALES_STAGES } from "@/lib/hubspot/stages";
 import {
   detectMissedOpportunities,
+  formatDailyMissedOpportunitiesDm,
   formatMissedOpportunitiesBlocks,
   formatStandaloneMissedDm,
   groupMissedByRep,
   isAutomatedInboundEmail,
+  isSmsOptOut,
+  parseQuoSmsDirection,
+  shouldRunMissedOpportunities,
   type MissedOpportunitiesInput,
 } from "@/lib/missed-opportunities";
 
@@ -166,7 +170,30 @@ describe("missed-opportunities detector", () => {
     expect(JSON.stringify(blocks)).toContain("Alpha Injury Law");
 
     const standalone = formatStandaloneMissedDm("Tue, Dec 15", "Alex Q", byRep.get("alex@silentwitness.ai")!);
-    expect(standalone[0].text).toContain("1 missed opportunities for Alex");
+    expect(standalone[0].text).toContain("1 flagged for Alex");
+  });
+
+  it("classifies Quo outgoing SMS as outbound (never inbound), ignores STOP opt-outs, and guards 7 AM PT daily schedule", () => {
+    expect(parseQuoSmsDirection("outgoing")).toBe("outbound");
+    expect(parseQuoSmsDirection("outbound")).toBe("outbound");
+    expect(parseQuoSmsDirection("incoming")).toBe("inbound");
+    expect(parseQuoSmsDirection("inbound")).toBe("inbound");
+
+    expect(isSmsOptOut("STOP")).toBe(true);
+    expect(isSmsOptOut("unsubscribe please")).toBe(true);
+    expect(isSmsOptOut("Yes let's talk tomorrow at 2")).toBe(false);
+
+    // 7:00 AM PST in December = 15:00 UTC
+    const dec15At7amPst = new Date("2026-12-15T15:00:00.000Z");
+    expect(shouldRunMissedOpportunities(dec15At7amPst, null)).toEqual({ run: true, day: "2026-12-15" });
+    expect(shouldRunMissedOpportunities(dec15At7amPst, "2026-12-15").run).toBe(false);
+    // 6:00 AM PST (14:00 UTC in winter) must be skipped
+    expect(shouldRunMissedOpportunities(new Date("2026-12-15T14:00:00.000Z"), null).run).toBe(false);
+    // 7:00 AM PDT in July = 14:00 UTC
+    expect(shouldRunMissedOpportunities(new Date("2026-07-15T14:00:00.000Z"), null)).toEqual({ run: true, day: "2026-07-15" });
+
+    const dm = formatDailyMissedOpportunitiesDm("Tue, Dec 15", "Alex Q", []);
+    expect(dm[0].text).toContain("0 flagged for Alex");
   });
 
   it("flags Read.ai calls with unfollowed next step after 3+ days and deduplicates by entity", () => {

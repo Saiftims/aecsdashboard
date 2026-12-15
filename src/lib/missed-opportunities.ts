@@ -165,6 +165,44 @@ const EARLY_ACTIVE_STAGES = new Set<string>([
 const AUTOMATED_EMAIL_RE = /(no-?reply|noreply|donotreply|mailer-daemon|postmaster|calendar-notification|notifications?@|bounce|automated|support@|billing@|receipts@|invoice@|updates@|marketing@|newsletter@)/i;
 const AUTOMATED_DOMAIN_RE = /(silentwitness\.ai|calendly\.com|read\.ai|stripe\.com|hubspot\.com|google\.com|zoom\.us|docusign\.|openphone\.com|quo\.com|facebookmail\.com|linkedin\.com|slack\.com)$/i;
 const AUTO_REPLY_SUBJECT_RE = /^(automatic reply|auto-?reply|out of office|ooo\b|undeliverable|delivery status notification|mail delivery|accepted:|declined:|tentative:|canceled:|cancelled:|invitation:|updated invitation:)/i;
+const SMS_OPTOUT_RE = /^\s*(stop|stopall|unsubscribe|cancel|end|quit|opt\s*out|remove|wrong number)\b/i;
+
+export const MISSED_OPPS_DEFAULT_RECIPIENTS = [
+  "alex@silentwitness.ai",
+  "chris@silentwitness.ai",
+] as const;
+
+export function parseQuoSmsDirection(raw: string | null | undefined): "inbound" | "outbound" {
+  const s = (raw ?? "").trim().toLowerCase();
+  if (s === "incoming" || s === "inbound" || s.startsWith("in")) return "inbound";
+  return "outbound";
+}
+
+export function isSmsOptOut(body: string | null | undefined): boolean {
+  return SMS_OPTOUT_RE.test((body ?? "").trim());
+}
+
+/** Daily 7:00 AM America/Los_Angeles schedule guard (handles PST = 15:00 UTC
+ * and PDT = 14:00 UTC when cron is `0 14,15 * * *`). */
+export function shouldRunMissedOpportunities(
+  now: Date,
+  lastSentDay: string | null | undefined,
+): { run: boolean; day: string; reason?: string } {
+  const parts = new Intl.DateTimeFormat("en-CA", {
+    timeZone: "America/Los_Angeles",
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+    hour: "2-digit",
+    hourCycle: "h23",
+  }).formatToParts(now);
+  const get = (t: string) => parts.find((p) => p.type === t)?.value ?? "";
+  const day = `${get("year")}-${get("month")}-${get("day")}`;
+  const hour = Number(get("hour"));
+  if (hour !== 7) return { run: false, day, reason: `outside 7 AM PT window (hour=${hour})` };
+  if (lastSentDay === day) return { run: false, day, reason: `already sent for ${day}` };
+  return { run: true, day };
+}
 
 export function normPhoneDigits(raw: string | null | undefined): string {
   const digits = (raw ?? "").replace(/\D/g, "");
@@ -449,6 +487,7 @@ export function detectMissedOpportunities(input: MissedOpportunitiesInput): Miss
   for (const s of input.sms) {
     if (s.direction !== "inbound") continue;
     if (nowMs - s.ts < 4 * HOUR_MS || nowMs - s.ts > 7 * DAY_MS) continue;
+    if (!s.body.trim() || isSmsOptOut(s.body)) continue;
     const p = normPhoneDigits(s.phone);
     if (!p) continue;
     const prev = latestInboundSmsByPhone.get(p);
@@ -781,35 +820,59 @@ export function formatMissedOpportunitiesBlocks(
   return blocks;
 }
 
-export function formatStandaloneMissedDm(
+export function formatDailyMissedOpportunitiesDm(
   dayLabel: string,
   repName: string,
   items: MissedOpportunity[],
 ): SlackMessagePayload[] {
   const firstName = repName.split(/\s+/)[0] || repName;
+  const counts: Record<MissedOpportunityCategory, number> = {
+    unanswered_email: 0,
+    no_show_unfollowed: 0,
+    cold_lead: 0,
+    needs_attention: 0,
+  };
+  for (const it of items) counts[it.category]++;
+  const summaryBits = [
+    counts.unanswered_email ? `*${counts.unanswered_email}* unanswered email/SMS` : null,
+    counts.no_show_unfollowed ? `*${counts.no_show_unfollowed}* demo no-show${counts.no_show_unfollowed === 1 ? "" : "s"}` : null,
+    counts.needs_attention ? `*${counts.needs_attention}* overdue / call next step${counts.needs_attention === 1 ? "" : "s"}` : null,
+    counts.cold_lead ? `*${counts.cold_lead}* cold lead${counts.cold_lead === 1 ? "" : "s"}` : null,
+  ].filter(Boolean);
+
   const blocks: SlackBlock[] = [
     {
       type: "header",
-      text: { type: "plain_text", text: `Daily Pipeline Radar — ${dayLabel}`, emoji: true },
+      text: { type: "plain_text", text: `Missed Opportunities — ${dayLabel}`, emoji: true },
     },
     {
       type: "section",
       text: {
         type: "mrkdwn",
-        text: `Morning ${esc(firstName)} — no scheduled calls on your calendar today, so here are the *${items.length}* missed opportunities & follow-ups worth working first:`,
+        text: items.length
+          ? `Morning ${esc(firstName)} — here are your top follow-ups to save today (${summaryBits.join(" · ")}):`
+          : `Morning ${esc(firstName)} — inbox & pipeline look clean this morning (0 missed opportunities flagged).`,
       },
     },
-    ...formatMissedOpportunitiesBlocks(items, { heading: "Missed Opportunities", showOwner: false, maxItems: 10 }),
+    ...formatMissedOpportunitiesBlocks(items, { heading: "Priority Follow-Ups", showOwner: false, maxItems: 12 }),
     {
       type: "context",
       elements: [{
         type: "mrkdwn",
-        text: "Reply in this thread if you want full firm intel or a draft follow-up email for any of these.",
+        text: "Reply in this thread if you want full firm intel or a draft follow-up email/text for any of these.",
       }],
     },
   ];
   return [{
-    text: `Daily Pipeline Radar (${dayLabel}): ${items.length} missed opportunities for ${firstName}`,
+    text: `Missed Opportunities (${dayLabel}): ${items.length} flagged for ${firstName}`,
     blocks,
   }];
+}
+
+export function formatStandaloneMissedDm(
+  dayLabel: string,
+  repName: string,
+  items: MissedOpportunity[],
+): SlackMessagePayload[] {
+  return formatDailyMissedOpportunitiesDm(dayLabel, repName, items);
 }

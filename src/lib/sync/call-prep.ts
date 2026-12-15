@@ -16,7 +16,6 @@ import {
   dedupeScheduledCalls,
   fallbackBriefing,
   filterCallsDueForReminder,
-  formatDayLabel,
   formatOneHourReminderMessages,
   formatRepPrepMessages,
   formatTeamDigestMessages,
@@ -52,8 +51,6 @@ import {
 } from "@/lib/slack/client";
 import { must, selectAll, supabaseService } from "@/lib/supabase/server";
 import {
-  formatStandaloneMissedDm,
-  groupMissedByRep,
   type MissedOpportunitiesReport,
   type MissedOpportunityCategory,
 } from "@/lib/missed-opportunities";
@@ -1144,39 +1141,17 @@ export async function runCallPrep(opts: CallPrepOptions = {}): Promise<CallPrepR
   }
 
   const repGroups = groupCallsByRep(prepared);
-  const missedByRep = groupMissedByRep(missedReport);
   const teamDigest = formatTeamDigestMessages(day, prepared, missedReport);
-
-  // Build DM payloads for every rep who has calls today OR has missed opportunities to work.
-  const ownerNameByEmail = new Map<string, string>();
-  for (const o of owners) {
-    const em = normEmail(o.email);
-    if (em) ownerNameByEmail.set(em, ownerDisplayName(o) ?? em);
-  }
-  const repDmTargets: { email: string; name: string; calls: number; missed: number; messages: SlackMessagePayload[] }[] = [];
-  const coveredRepEmails = new Set<string>();
-  for (const rep of repGroups) {
-    const repMissed = missedByRep.get(rep.email) ?? [];
-    coveredRepEmails.add(rep.email);
-    repDmTargets.push({
-      email: rep.email,
-      name: rep.name,
-      calls: rep.calls.length,
-      missed: repMissed.length,
-      messages: formatRepPrepMessages(day, rep, repMissed),
-    });
-  }
-  for (const [email, repMissed] of missedByRep) {
-    if (coveredRepEmails.has(email) || !repMissed.length || !email.endsWith("@silentwitness.ai")) continue;
-    const name = ownerNameByEmail.get(email) ?? repMissed[0]?.ownerName ?? email;
-    repDmTargets.push({
-      email,
-      name,
-      calls: 0,
-      missed: repMissed.length,
-      messages: formatStandaloneMissedDm(formatDayLabel(day), name, repMissed),
-    });
-  }
+  // Missed Opportunities are DM'd separately to Alex & Chris at 7:00 AM PT
+  // via `/api/cron/missed-opportunities`, so the 7:30 AM Call Prep DM stays
+  // focused strictly on today's scheduled calls (no duplicate DM 30 min later).
+  const repDmTargets = repGroups.map((rep) => ({
+    email: rep.email,
+    name: rep.name,
+    calls: rep.calls.length,
+    missed: 0,
+    messages: formatRepPrepMessages(day, rep),
+  }));
   const repDms = repDmTargets.map((r) => ({ email: r.email, name: r.name, messages: r.messages }));
 
   const botConfigured = Boolean(env.slackBotToken());
