@@ -36,6 +36,7 @@ const COMPANY_PROPS = [
   "sw_active_champion", "sw_onboarding_status",
   "sw_expansion_potential", "sw_at_risk_reason", "sw_health_override",
   "address", "city", "state", "zip", "country",
+  "linkedin_company_page", "facebook_company_page", "sw_instagram_url",
 ];
 
 const CONTACT_PROPS = [
@@ -48,6 +49,7 @@ const CONTACT_PROPS = [
   "sw_last_meaningful_contact_date", "sw_qualification_status",
   "sw_primary_objection", "sw_next_step", "sw_next_step_date",
   "sw_champion_status",
+  "hs_linkedin_url", "sw_facebook_url", "sw_instagram_url",
 ];
 
 const DEAL_PROPS = [

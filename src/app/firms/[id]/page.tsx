@@ -90,6 +90,15 @@ export default async function FirmPage({
             {mapping ? <Badge tone="blue">Firm ID: {mapping.sw_organization_id ?? mapping.sw_account_id}</Badge>
                      : <Badge tone="yellow">No firm mapping</Badge>}
             <span>HubSpot: {company.hubspot_id}</span>
+            {p.linkedin_company_page ? (
+              <a href={String(p.linkedin_company_page)} target="_blank" rel="noreferrer" className="text-blue-600 hover:underline dark:text-blue-400">LinkedIn</a>
+            ) : null}
+            {p.facebook_company_page ? (
+              <a href={String(p.facebook_company_page)} target="_blank" rel="noreferrer" className="text-blue-600 hover:underline dark:text-blue-400">Facebook</a>
+            ) : null}
+            {p.sw_instagram_url ? (
+              <a href={String(p.sw_instagram_url)} target="_blank" rel="noreferrer" className="text-blue-600 hover:underline dark:text-blue-400">Instagram</a>
+            ) : null}
           </span>
         }
         actions={
@@ -237,7 +246,14 @@ export default async function FirmPage({
                   <div key="r" className="space-y-0.5 text-xs">
                     {c.email ? <div><TextLink href={`mailto:${c.email}`}>{c.email}</TextLink></div> : null}
                     {cp.phone ? <div><TextLink href={`tel:${cp.phone}`}>{cp.phone}</TextLink></div> : null}
-                    {!c.email && !cp.phone ? (
+                    {(cp.hs_linkedin_url || cp.sw_facebook_url || cp.sw_instagram_url) ? (
+                      <div className="flex flex-wrap gap-2 pt-0.5">
+                        {cp.hs_linkedin_url ? <a href={String(cp.hs_linkedin_url)} target="_blank" rel="noreferrer" className="text-blue-600 hover:underline dark:text-blue-400">LI</a> : null}
+                        {cp.sw_facebook_url ? <a href={String(cp.sw_facebook_url)} target="_blank" rel="noreferrer" className="text-blue-600 hover:underline dark:text-blue-400">FB</a> : null}
+                        {cp.sw_instagram_url ? <a href={String(cp.sw_instagram_url)} target="_blank" rel="noreferrer" className="text-blue-600 hover:underline dark:text-blue-400">IG</a> : null}
+                      </div>
+                    ) : null}
+                    {!c.email && !cp.phone && !cp.hs_linkedin_url && !cp.sw_facebook_url && !cp.sw_instagram_url ? (
                       <span className="text-zinc-400">no email / phone on record</span>
                     ) : null}
                   </div>,
