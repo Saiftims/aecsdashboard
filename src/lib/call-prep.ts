@@ -13,6 +13,11 @@ import {
   type FirmContactHint,
   type FirmIntel,
 } from "@/lib/firm-intel";
+import {
+  formatMissedOpportunitiesBlocks,
+  type MissedOpportunitiesReport,
+  type MissedOpportunity,
+} from "@/lib/missed-opportunities";
 export type { FirmIntel };
 
 export const PREP_TIMEZONE = "America/Los_Angeles";
@@ -576,8 +581,12 @@ function callBlocks(pc: PreparedCall, showHosts: boolean): SlackBlock[] {
   return blocks;
 }
 
-/** Build the Slack DM message(s) for one rep's daily call prep. */
-export function formatRepPrepMessages(day: string, rep: RepCallGroup): SlackMessagePayload[] {
+/** Build the Slack DM message(s) for one rep's daily call prep + missed opportunities. */
+export function formatRepPrepMessages(
+  day: string,
+  rep: RepCallGroup,
+  missedItems: MissedOpportunity[] = [],
+): SlackMessagePayload[] {
   const dayLabel = formatDayLabel(day);
   const count = rep.calls.length;
   const firstName = rep.name.split(/\s+/)[0] || rep.name;
@@ -596,14 +605,28 @@ export function formatRepPrepMessages(day: string, rep: RepCallGroup): SlackMess
     },
   ];
   for (const pc of rep.calls) blocks.push(...callBlocks(pc, false));
+  if (missedItems.length) {
+    blocks.push(
+      ...formatMissedOpportunitiesBlocks(missedItems, {
+        heading: "Missed Opportunities & Follow-Up Radar",
+        showOwner: false,
+        maxItems: 8,
+      }),
+    );
+  }
+  const missedTag = missedItems.length ? ` + ${missedItems.length} missed opportunities` : "";
   return [{
-    text: `Daily Call Prep (${dayLabel}): ${count} ${count === 1 ? "call" : "calls"} for ${firstName}`,
+    text: `Daily Call Prep (${dayLabel}): ${count} ${count === 1 ? "call" : "calls"}${missedTag} for ${firstName}`,
     blocks,
   }];
 }
 
 /** Build the combined team digest for the Slack channel. */
-export function formatTeamDigestMessages(day: string, prepared: PreparedCall[]): SlackMessagePayload[] {
+export function formatTeamDigestMessages(
+  day: string,
+  prepared: PreparedCall[],
+  missedReport?: MissedOpportunitiesReport | null,
+): SlackMessagePayload[] {
   const dayLabel = formatDayLabel(day);
   const count = prepared.length;
   const scheduleLines = prepared.map((pc) => {
@@ -615,16 +638,37 @@ export function formatTeamDigestMessages(day: string, prepared: PreparedCall[]):
   const blocks: SlackBlock[] = [
     {
       type: "header",
-      text: { type: "plain_text", text: `Daily Call Prep — ${dayLabel} (${count} scheduled ${count === 1 ? "call" : "calls"})`, emoji: true },
+      text: {
+        type: "plain_text",
+        text: count > 0
+          ? `Daily Call Prep — ${dayLabel} (${count} scheduled ${count === 1 ? "call" : "calls"})`
+          : `Daily Pipeline Radar — ${dayLabel}`,
+        emoji: true,
+      },
     },
     {
       type: "section",
-      text: { type: "mrkdwn", text: `*Today's lineup:*\n${scheduleLines}` },
+      text: {
+        type: "mrkdwn",
+        text: count > 0
+          ? `*Today's lineup:*\n${scheduleLines}`
+          : "_No scheduled sales/CS calls on the calendar today._",
+      },
     },
   ];
   for (const pc of prepared) blocks.push(...callBlocks(pc, true));
+  if (missedReport && missedReport.items.length) {
+    blocks.push(
+      ...formatMissedOpportunitiesBlocks(missedReport.items, {
+        heading: "Team Missed Opportunities & Follow-Up Radar",
+        showOwner: true,
+        maxItems: 10,
+      }),
+    );
+  }
+  const missedTag = missedReport?.total ? ` · ${missedReport.total} missed opportunities` : "";
   return [{
-    text: `Daily Call Prep (${dayLabel}): ${count} scheduled ${count === 1 ? "call" : "calls"}`,
+    text: `Daily Call Prep (${dayLabel}): ${count} scheduled ${count === 1 ? "call" : "calls"}${missedTag}`,
     blocks,
   }];
 }

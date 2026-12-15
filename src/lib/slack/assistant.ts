@@ -15,6 +15,7 @@ import { hsAssociationsBatch, hsRequest, type HsObject } from "@/lib/hubspot/cli
 import { normEmail, normPhone } from "@/lib/reconcile-contacts";
 import { selectAll, supabaseService } from "@/lib/supabase/server";
 import { runCallPrep } from "@/lib/sync/call-prep";
+import { collectMissedOpportunities } from "@/lib/sync/missed-opportunities";
 import { pacificDateParts } from "@/lib/call-prep";
 import { extractCaseManagersFromContacts, inferFirmSizeBand } from "@/lib/firm-intel";
 import {
@@ -194,11 +195,27 @@ const TOOLS = [
   },
   {
     name: "get_daily_call_prep",
-    description: "Run the live daily call-prep schedule lookup (Calendly bookings + HubSpot meetings) for today or a specific Pacific date YYYY-MM-DD, returning full briefings for scheduled calls.",
+    description: "Run the live daily call-prep schedule lookup (Calendly bookings + HubSpot meetings) for today or a specific Pacific date YYYY-MM-DD, returning full briefings for scheduled calls plus missed opportunities.",
     input_schema: {
       type: "object",
       properties: {
         date: { type: "string", description: "Optional YYYY-MM-DD in America/Los_Angeles (defaults to today)." },
+      },
+    },
+  },
+  {
+    name: "get_missed_opportunities",
+    description: "Scan live HubSpot emails, Quo calls & SMS, HubSpot deals/tasks, and Read.ai call notes to identify missed opportunities: (1) unanswered prospect emails & texts, (2) demo no-shows not yet rebooked/chased, (3) active leads & post-demo deals gone cold, and (4) prospects needing attention (un-superseded overdue tasks or Read.ai promised next steps with no follow-up).",
+    input_schema: {
+      type: "object",
+      properties: {
+        owner_name_or_email: { type: "string", description: "Optional rep name or email filter (e.g. 'Alex', 'Chris', 'Nick')." },
+        category: {
+          type: "string",
+          enum: ["all", "unanswered_email", "no_show_unfollowed", "cold_lead", "needs_attention"],
+          description: "Optional category filter (defaults to 'all').",
+        },
+        limit: { type: "number", description: "Max items to return (default 20, max 40)." },
       },
     },
   },
@@ -1300,7 +1317,49 @@ async function runTool(
           dryRun: true,
           force: true,
         });
-        return { day: res.day, scheduled: res.scheduled, calls: res.preview?.calls ?? [] };
+        return {
+          day: res.day,
+          scheduled: res.scheduled,
+          calls: res.preview?.calls ?? [],
+          missed_opportunities: res.missedOpportunities ?? null,
+        };
+      }
+      case "get_missed_opportunities": {
+        const report = await collectMissedOpportunities();
+        const ownerQ = typeof rawInput.owner_name_or_email === "string" ? rawInput.owner_name_or_email.trim().toLowerCase() : "";
+        const catQ = typeof rawInput.category === "string" ? rawInput.category.trim() : "all";
+        const limit = Math.min(Math.max(Number(rawInput.limit) || 20, 1), 40);
+        let filtered = report.items;
+        if (ownerQ) {
+          filtered = filtered.filter(
+            (i) =>
+              (i.ownerEmail ?? "").toLowerCase().includes(ownerQ) ||
+              (i.ownerName ?? "").toLowerCase().includes(ownerQ),
+          );
+        }
+        if (catQ && catQ !== "all") {
+          filtered = filtered.filter((i) => i.category === catQ);
+        }
+        return {
+          generated_at: report.generatedAt,
+          total_team_flagged: report.total,
+          counts_by_category: report.counts,
+          matching_count: filtered.length,
+          items: filtered.slice(0, limit).map((i) => ({
+            category: i.category,
+            firm: i.firmOrName,
+            contact: i.contactName,
+            email: i.contactEmail,
+            phone: i.contactPhone,
+            stage: i.dealStage,
+            owner: i.ownerName ?? i.ownerEmail,
+            waiting: i.waitingLabel,
+            summary: i.summary,
+            recommended_action: i.recommendedAction,
+            hubspot_url: i.hubspotUrl,
+            dashboard_url: i.dashboardUrl,
+          })),
+        };
       }
       default:
         return { error: `Unknown tool: ${name}` };
@@ -1328,6 +1387,7 @@ Context on Silent Witness:
 
 How to operate:
 - ALWAYS call \`get_gtm_dashboard\` for ANY question about revenue (MTD or historical), MRR/ARR, monthly targets, MQLs, demos, new firms, case volume, CAC/LTV/payback/retention, rep activity, speed-to-lead, demos per qualified lead, Meta ad spend/CPL, cash/burn/runway/expenses, or dashboard health. NEVER try to estimate or manually sum revenue/MRR from partial rows in \`get_customer_behavior\` or HubSpot deals.
+- ALWAYS call \`get_missed_opportunities\` when asked about leads gone cold, unanswered emails or texts, demo no-shows to chase, overdue follow-ups, or prospects requiring attention.
 - When asked about a specific firm or person, call \`search_crm\` first, then \`get_firm_dossier\` to get the full 360-degree record (Read.ai calls, live emails, Quo calls/SMS, tasks, cases, Stripe plan).
 - When summarizing or researching ANY firm, proactively combine CRM data with \`web_search\` (firm website, About/Team/Staff pages, LinkedIn) to cover: (1) *who they are*, (2) *where they are based* (HQ + offices), (3) *type of practice* (Plaintiff PI / MVA / trucking / defense / etc.), (4) *general size* — *Small (1–10 staff)*, *Medium (11–50)*, or *Large (51+)* inferred from employee/attorney headcount with the evidence, and (5) *who the Case Managers are* (from CRM contacts + public team/LinkedIn pages; state clearly if none are publicly listed and never invent names).
 - Format replies cleanly for Slack mrkdwn: use *bold* (single asterisks, NOT **double**), bullet lists (•), and clickable Slack links (<url|label>). Keep answers tight, high-signal, and directly actionable.

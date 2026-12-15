@@ -16,6 +16,7 @@ import {
   dedupeScheduledCalls,
   fallbackBriefing,
   filterCallsDueForReminder,
+  formatDayLabel,
   formatOneHourReminderMessages,
   formatRepPrepMessages,
   formatTeamDigestMessages,
@@ -50,6 +51,13 @@ import {
   type SlackMessagePayload,
 } from "@/lib/slack/client";
 import { must, selectAll, supabaseService } from "@/lib/supabase/server";
+import {
+  formatStandaloneMissedDm,
+  groupMissedByRep,
+  type MissedOpportunitiesReport,
+  type MissedOpportunityCategory,
+} from "@/lib/missed-opportunities";
+import { collectMissedOpportunities } from "@/lib/sync/missed-opportunities";
 import { INTERVIEW_HOSTS, isInterviewEvent } from "@/lib/sync/calendly";
 
 const CALENDLY_BASE = "https://api.calendly.com";
@@ -76,9 +84,24 @@ export interface CallPrepResult {
   scheduled: { calendly: number; hubspot: number; unique: number };
   briefed: number;
   fallbacks: number;
+  missedOpportunities?: {
+    total: number;
+    counts: Record<MissedOpportunityCategory, number>;
+    topItems: {
+      category: MissedOpportunityCategory;
+      firmOrName: string;
+      contactName: string | null;
+      ownerName: string | null;
+      ownerEmail: string | null;
+      waitingLabel: string;
+      summary: string;
+      recommendedAction: string;
+      hubspotUrl: string | null;
+    }[];
+  };
   delivery: {
     botConfigured: boolean;
-    dms: { rep: string; email: string; calls: number; sent: boolean; note?: string }[];
+    dms: { rep: string; email: string; calls: number; missed?: number; sent: boolean; note?: string }[];
     channel: { sent: boolean; target: string | null; messages: number; note?: string };
   };
   preview?: {
@@ -1077,7 +1100,27 @@ export async function runCallPrep(opts: CallPrepOptions = {}): Promise<CallPrepR
 
   const uniqueCalls = enrichAndDedupeCalls(calCalls, hsCalls, crm);
 
-  if (!uniqueCalls.length) {
+  const scheduledEntityKeys = new Set<string>();
+  for (const call of uniqueCalls) {
+    if (call.dealId) scheduledEntityKeys.add(`deal:${call.dealId}`);
+    if (call.companyId) scheduledEntityKeys.add(`co:${call.companyId}`);
+    for (const cid of call.contactIds) scheduledEntityKeys.add(`ct:${cid}`);
+  }
+
+  const [prepared, missedReport] = await Promise.all([
+    uniqueCalls.length ? hydrateAndSynthesizeCalls(uniqueCalls, now, startMs, crm) : Promise.resolve([] as PreparedCall[]),
+    collectMissedOpportunities({ now, scheduledEntityKeys }).catch((e): MissedOpportunitiesReport => {
+      console.error("call-prep missed opportunities error:", e instanceof Error ? e.message : e);
+      return {
+        generatedAt: now.toISOString(),
+        total: 0,
+        counts: { unanswered_email: 0, no_show_unfollowed: 0, cold_lead: 0, needs_attention: 0 },
+        items: [],
+      };
+    }),
+  ]);
+
+  if (!uniqueCalls.length && missedReport.total === 0) {
     if (!dryRun) {
       await must("settings call_prep_last_sent_day", sb.from("settings").upsert(
         { key: SETTING_KEY, value: day, updated_at: now.toISOString() },
@@ -1090,24 +1133,51 @@ export async function runCallPrep(opts: CallPrepOptions = {}): Promise<CallPrepR
       scheduled: { calendly: calCalls.length, hubspot: hsCalls.length, unique: 0 },
       briefed: 0,
       fallbacks: 0,
+      missedOpportunities: { total: 0, counts: missedReport.counts, topItems: [] },
       delivery: {
         botConfigured: Boolean(env.slackBotToken()),
         dms: [],
-        channel: { sent: false, target: null, messages: 0, note: "No scheduled calls today" },
+        channel: { sent: false, target: null, messages: 0, note: "No scheduled calls or missed opportunities today" },
       },
       ...(dryRun ? { preview: { calls: [], teamDigest: [], repDms: [] } } : {}),
     };
   }
 
-  const prepared = await hydrateAndSynthesizeCalls(uniqueCalls, now, startMs, crm);
-
   const repGroups = groupCallsByRep(prepared);
-  const teamDigest = formatTeamDigestMessages(day, prepared);
-  const repDms = repGroups.map((rep) => ({
-    email: rep.email,
-    name: rep.name,
-    messages: formatRepPrepMessages(day, rep),
-  }));
+  const missedByRep = groupMissedByRep(missedReport);
+  const teamDigest = formatTeamDigestMessages(day, prepared, missedReport);
+
+  // Build DM payloads for every rep who has calls today OR has missed opportunities to work.
+  const ownerNameByEmail = new Map<string, string>();
+  for (const o of owners) {
+    const em = normEmail(o.email);
+    if (em) ownerNameByEmail.set(em, ownerDisplayName(o) ?? em);
+  }
+  const repDmTargets: { email: string; name: string; calls: number; missed: number; messages: SlackMessagePayload[] }[] = [];
+  const coveredRepEmails = new Set<string>();
+  for (const rep of repGroups) {
+    const repMissed = missedByRep.get(rep.email) ?? [];
+    coveredRepEmails.add(rep.email);
+    repDmTargets.push({
+      email: rep.email,
+      name: rep.name,
+      calls: rep.calls.length,
+      missed: repMissed.length,
+      messages: formatRepPrepMessages(day, rep, repMissed),
+    });
+  }
+  for (const [email, repMissed] of missedByRep) {
+    if (coveredRepEmails.has(email) || !repMissed.length || !email.endsWith("@silentwitness.ai")) continue;
+    const name = ownerNameByEmail.get(email) ?? repMissed[0]?.ownerName ?? email;
+    repDmTargets.push({
+      email,
+      name,
+      calls: 0,
+      missed: repMissed.length,
+      messages: formatStandaloneMissedDm(formatDayLabel(day), name, repMissed),
+    });
+  }
+  const repDms = repDmTargets.map((r) => ({ email: r.email, name: r.name, messages: r.messages }));
 
   const botConfigured = Boolean(env.slackBotToken());
   const delivery: CallPrepResult["delivery"] = {
@@ -1120,32 +1190,33 @@ export async function runCallPrep(opts: CallPrepOptions = {}): Promise<CallPrepR
     // 1. DM each rep individually (requires SLACK_BOT_TOKEN).
     if (!opts.channelOnly) {
       if (!botConfigured) {
-        for (const r of repGroups) {
+        for (const r of repDmTargets) {
           delivery.dms.push({
             rep: r.name,
             email: r.email,
-            calls: r.calls.length,
+            calls: r.calls,
+            missed: r.missed,
             sent: false,
             note: "SLACK_BOT_TOKEN not set",
           });
         }
       } else {
-        for (const r of repGroups) {
+        for (const r of repDmTargets) {
           try {
             const slackUser = await lookupSlackUserByEmail(r.email);
             if (!slackUser) {
-              delivery.dms.push({ rep: r.name, email: r.email, calls: r.calls.length, sent: false, note: "Slack user not found for email" });
+              delivery.dms.push({ rep: r.name, email: r.email, calls: r.calls, missed: r.missed, sent: false, note: "Slack user not found for email" });
               continue;
             }
             const dmChannel = await openDmChannel(slackUser.id);
-            const payloads = formatRepPrepMessages(day, r);
-            await postBotMessages(dmChannel, payloads);
-            delivery.dms.push({ rep: r.name, email: r.email, calls: r.calls.length, sent: true });
+            await postBotMessages(dmChannel, r.messages);
+            delivery.dms.push({ rep: r.name, email: r.email, calls: r.calls, missed: r.missed, sent: true });
           } catch (e) {
             delivery.dms.push({
               rep: r.name,
               email: r.email,
-              calls: r.calls.length,
+              calls: r.calls,
+              missed: r.missed,
               sent: false,
               note: e instanceof Error ? e.message : String(e),
             });
@@ -1185,6 +1256,21 @@ export async function runCallPrep(opts: CallPrepOptions = {}): Promise<CallPrepR
     scheduled: { calendly: calCalls.length, hubspot: hsCalls.length, unique: uniqueCalls.length },
     briefed: prepared.length,
     fallbacks: prepared.filter((p) => p.usedFallback).length,
+    missedOpportunities: {
+      total: missedReport.total,
+      counts: missedReport.counts,
+      topItems: missedReport.items.slice(0, 15).map((i) => ({
+        category: i.category,
+        firmOrName: i.firmOrName,
+        contactName: i.contactName,
+        ownerName: i.ownerName,
+        ownerEmail: i.ownerEmail,
+        waitingLabel: i.waitingLabel,
+        summary: i.summary,
+        recommendedAction: i.recommendedAction,
+        hubspotUrl: i.hubspotUrl,
+      })),
+    },
     delivery,
     ...(dryRun
       ? {
