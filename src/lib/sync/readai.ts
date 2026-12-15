@@ -38,6 +38,12 @@ import {
   type SlackBlock,
   type SlackMessagePayload,
 } from "@/lib/slack/client";
+import {
+  formatFirmIntelSlackMrkdwn,
+  researchFirmIntel,
+  type FirmContactHint,
+  type FirmIntel,
+} from "@/lib/firm-intel";
 
 // ---------------------------------------------------------------------------
 // Read.ai payload
@@ -798,6 +804,7 @@ export function formatCallNotesDm(
   x: Extraction,
   links: { hubspotUrl?: string | null; dashboardUrl?: string | null; reportUrl?: string | null },
   firmFallback?: string | null,
+  firmIntel?: FirmIntel | null,
 ): SlackMessagePayload {
   const firm = x.firm_name ?? firmFallback ?? p.title ?? "Sales call";
   const who = x.primary_contact
@@ -838,6 +845,13 @@ export function formatCallNotesDm(
       },
     },
   ];
+
+  if (firmIntel) {
+    blocks.push({
+      type: "section",
+      text: { type: "mrkdwn", text: formatFirmIntelSlackMrkdwn(firmIntel).slice(0, 2900) },
+    });
+  }
 
   const detailsLines: string[] = [];
   if (facts.length) detailsLines.push(`*Captured in HubSpot*\n${facts.map((f) => `• ${escSlack(f)}`).join("\n")}`);
@@ -997,15 +1011,66 @@ export async function processMeeting(sessionId: string): Promise<Record<string, 
         link ? `<${link}|HubSpot>` : null,
       ].filter(Boolean).join(" · "));
 
-      // DM structured call notes directly to every internal rep invited to the call.
+      // DM structured call notes + researched Firm Intel directly to every
+      // internal rep invited to the call.
       const inviteeEmails = internalCallInvitees(p, split.internal);
-      const dmPayload = formatCallNotesDm(
-        p,
-        x,
-        { hubspotUrl: link || null, dashboardUrl, reportUrl: p.report_url ?? null },
-        r.company?.properties.name ?? null,
-      );
-      await dmCallNotesToAttendees(inviteeEmails, dmPayload);
+      if (inviteeEmails.length && env.slackBotToken()) {
+        let firmIntel: FirmIntel | null = null;
+        try {
+          type CachedCo = {
+            name: string | null;
+            domain: string | null;
+            firm_segment: string | null;
+            properties: Record<string, string | null> | null;
+          };
+          let cachedCo: CachedCo | null = null;
+          const contacts: FirmContactHint[] = [];
+          if (r.company?.id) {
+            const [coRes, ctRes] = await Promise.all([
+              sb.from("companies").select("name, domain, firm_segment, properties").eq("hubspot_id", r.company.id).maybeSingle(),
+              sb.from("contacts").select("first_name, last_name, email, properties").eq("company_hubspot_id", r.company.id).limit(30),
+            ]);
+            cachedCo = (coRes.data ?? null) as CachedCo | null;
+            for (const c of (ctRes.data ?? []) as { first_name: string | null; last_name: string | null; email: string | null; properties: Record<string, string | null> | null }[]) {
+              const nm = [c.first_name, c.last_name].filter(Boolean).join(" ").trim();
+              if (!nm) continue;
+              contacts.push({
+                name: nm,
+                title: (c.properties?.jobtitle ?? "").trim() || null,
+                role: (c.properties?.sw_contact_role ?? "").trim() || null,
+                email: c.email,
+              });
+            }
+          }
+          for (const att of [x.primary_contact, ...(x.other_firm_attendees ?? [])]) {
+            if (!att?.name) continue;
+            contacts.push({ name: att.name, title: att.role ?? null, role: att.role ?? null, email: att.email ?? null });
+          }
+          const cp = cachedCo?.properties ?? {};
+          const locParts = [cp.city, cp.state].map((s) => (s ?? "").trim()).filter(Boolean);
+          const empNum = Number(cp.numberofemployees);
+          firmIntel = await researchFirmIntel({
+            firmName: x.firm_name ?? cachedCo?.name ?? r.company?.properties.name ?? null,
+            firmDomain: cachedCo?.domain ?? r.company?.properties.domain ?? null,
+            firmLocation: locParts.length ? locParts.join(", ") : ((cp.address ?? "").trim() || null),
+            firmEmployees: Number.isFinite(empNum) && empNum > 0 ? Math.round(empNum) : null,
+            firmSegment: cachedCo?.firm_segment ?? cp.sw_firm_segment ?? null,
+            contacts,
+            extraContext: x.summary,
+          });
+        } catch (e) {
+          console.error("readai firm intel:", e instanceof Error ? e.message : e);
+        }
+
+        const dmPayload = formatCallNotesDm(
+          p,
+          x,
+          { hubspotUrl: link || null, dashboardUrl, reportUrl: p.report_url ?? null },
+          r.company?.properties.name ?? null,
+          firmIntel,
+        );
+        await dmCallNotesToAttendees(inviteeEmails, dmPayload);
+      }
     }
     return { status: "synced", firm: x.firm_name, company: r.company?.id, deal: r.deal?.id, contacts: r.contacts.length, created: { contacts: r.contactsCreated, company: r.companyCreated }, writes: w.writes, fields_new: w.acct.fields_new, fields_set: w.acct.fields_set, properties: propNotes };
   } catch (e) {

@@ -62,11 +62,23 @@ describe("Read.ai post-call notes DMs", () => {
         reportUrl: payload.report_url,
       },
       null,
+      {
+        whoTheyAre: "Los Angeles plaintiff PI firm focusing on motor vehicle and trucking crashes.",
+        location: "Los Angeles, CA",
+        practiceType: "Plaintiff Personal Injury (MVA, trucking)",
+        sizeBand: "medium",
+        sizeDetail: "~22 staff (7 attorneys + support per team page)",
+        caseManagers: ["Elena Park (Senior Case Manager)"],
+      },
     );
 
     expect(dm.text).toContain("Call Notes — Smith Injury Law");
     expect(dm.text).toContain("Send 1 sample report");
     const serialized = JSON.stringify(dm.blocks);
+    expect(serialized).toContain("*Firm intel*");
+    expect(serialized).toContain("Los Angeles, CA");
+    expect(serialized).toContain("Medium (11–50 staff)");
+    expect(serialized).toContain("Elena Park (Senior Case Manager)");
     expect(serialized).toContain("CMS: Filevine");
     expect(serialized).toContain("MVA/mo: 25");
     expect(serialized).toContain("Asked if unused monthly cases roll over");

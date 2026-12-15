@@ -34,6 +34,11 @@ import {
   type PreparedCall,
   type ScheduledCall,
 } from "@/lib/call-prep";
+import {
+  extractCaseManagersFromContacts,
+  inferFirmSizeBand,
+  type FirmContactHint,
+} from "@/lib/firm-intel";
 import { env } from "@/lib/env";
 import { hsAssociationsBatch, hsRequest, type HsObject } from "@/lib/hubspot/client";
 import { normEmail, normPhone } from "@/lib/reconcile-contacts";
@@ -438,10 +443,11 @@ async function synthesizeWithClaude(dossier: CallDossier): Promise<{ briefing: C
   const key = env.anthropicApiKey();
   if (!key) return { briefing: fallbackBriefing(dossier), usedFallback: true };
 
-  // Enable live web search so the prep agent actively researches firms/people
-  // we have sparse CRM info on (practice areas, firm size, verdicts, whether
-  // they are actually a PI law firm) before writing the talking points.
-  const userMsg = `${buildPrepPrompt(dossier)}\n\nIf firm details (headcount, practice areas, location, whether they actually handle personal injury / MVA cases, or key attorneys) are missing or unclear from the CRM dossier, run 1-2 quick web searches before returning the final JSON so your headline and talking points reflect real research on who we're calling.`;
+  // Enable live web search so the prep agent actively researches every firm:
+  // who they are, where they're based, type of practice, inferred size
+  // (Small 1-10 / Medium 11-50 / Large 51+ via employee/attorney headcount),
+  // and named Case Managers (from team/staff pages & LinkedIn).
+  const userMsg = `${buildPrepPrompt(dossier)}\n\nResearch this firm using web_search (check their website, About / Team / Staff / Attorneys pages, and LinkedIn) so your firmIntel block accurately reports: (1) who they are, (2) where they are based, (3) what type of practice they are, (4) their general size — Small (1-10 staff), Medium (11-50), or Large (51+) — inferred from employee/attorney headcount with the basis in sizeDetail, and (5) who their Case Managers are (plus Intake / Pre-Litigation Managers if listed). Never invent names.`;
 
   for (let attempt = 0; attempt < 2; attempt++) {
     try {
@@ -452,7 +458,7 @@ async function synthesizeWithClaude(dossier: CallDossier): Promise<{ briefing: C
           model: env.anthropicModel(),
           max_tokens: 10000,
           output_config: { effort: "low" },
-          tools: [{ type: "web_search_20250305", name: "web_search", max_uses: 3 }],
+          tools: [{ type: "web_search_20250305", name: "web_search", max_uses: 5 }],
           system: PREP_SYSTEM_PROMPT,
           messages: [{ role: "user", content: userMsg }],
         }),
@@ -468,7 +474,28 @@ async function synthesizeWithClaude(dossier: CallDossier): Promise<{ briefing: C
       }
       const data = (await res.json()) as { content?: { type: string; text?: string }[] };
       const text = (data.content ?? []).filter((c) => c.type === "text").map((c) => c.text ?? "").join("");
-      return { briefing: parseBriefingJson(text), usedFallback: false };
+      const parsed = parseBriefingJson(text);
+      // Preserve CRM-known location/size/case managers if Claude omitted them.
+      const crmCms = extractCaseManagersFromContacts(dossier.firmContacts ?? []);
+      const mergedCms = [...parsed.firmIntel.caseManagers];
+      const seenCm = new Set(mergedCms.map((s) => s.toLowerCase()));
+      for (const cm of crmCms) {
+        if (!seenCm.has(cm.toLowerCase())) {
+          seenCm.add(cm.toLowerCase());
+          mergedCms.push(cm);
+        }
+      }
+      const fallbackBand = inferFirmSizeBand(dossier.firmEmployees ?? null, dossier.firmSegment);
+      parsed.firmIntel = {
+        ...parsed.firmIntel,
+        location: parsed.firmIntel.location ?? dossier.firmLocation ?? null,
+        sizeBand: parsed.firmIntel.sizeBand !== "unknown" ? parsed.firmIntel.sizeBand : fallbackBand,
+        sizeDetail:
+          parsed.firmIntel.sizeDetail ??
+          (dossier.firmEmployees ? `~${dossier.firmEmployees} employees (HubSpot)` : null),
+        caseManagers: mergedCms.slice(0, 8),
+      };
+      return { briefing: parsed, usedFallback: false };
     } catch (e) {
       console.error("call-prep claude error:", e instanceof Error ? e.message : e);
     }
@@ -559,6 +586,7 @@ interface CrmLookup {
   ownersById: Map<string, OwnerRow>;
   contactById: Map<string, ContactRow>;
   contactByEmail: Map<string, ContactRow>;
+  contactsByCompany: Map<string, ContactRow[]>;
   companyById: Map<string, CompanyRow>;
   companyByDomain: Map<string, CompanyRow>;
   dealById: Map<string, DealRow>;
@@ -580,12 +608,18 @@ async function loadCrmLookup(ownersById: Map<string, OwnerRow>): Promise<CrmLook
 
   const contactById = new Map(contacts.map((c) => [c.hubspot_id, c]));
   const contactByEmail = new Map<string, ContactRow>();
+  const contactsByCompany = new Map<string, ContactRow[]>();
   for (const c of contacts) {
     const em = normEmail(c.email);
     if (em) contactByEmail.set(em, c);
     for (const extra of (c.properties?.hs_additional_emails ?? "").split(";")) {
       const ex = normEmail(extra);
       if (ex && !contactByEmail.has(ex)) contactByEmail.set(ex, c);
+    }
+    if (c.company_hubspot_id) {
+      const list = contactsByCompany.get(c.company_hubspot_id) ?? [];
+      list.push(c);
+      contactsByCompany.set(c.company_hubspot_id, list);
     }
   }
   const companyById = new Map(companies.map((c) => [c.hubspot_id, c]));
@@ -610,7 +644,7 @@ async function loadCrmLookup(ownersById: Map<string, OwnerRow>): Promise<CrmLook
     }
   }
   return {
-    ownersById, contactById, contactByEmail, companyById, companyByDomain,
+    ownersById, contactById, contactByEmail, contactsByCompany, companyById, companyByDomain,
     dealById, dealsByContact, dealsByCompany,
   };
 }
@@ -682,7 +716,7 @@ async function hydrateAndSynthesizeCalls(
   crm: CrmLookup,
 ): Promise<PreparedCall[]> {
   const sb = supabaseService();
-  const { contactById, companyById, dealById, ownersById } = crm;
+  const { contactById, contactsByCompany, companyById, dealById, ownersById } = crm;
 
   const allContactIds = [...new Set(uniqueCalls.flatMap((c) => c.contactIds))];
   const allDealIds = [...new Set(uniqueCalls.map((c) => c.dealId).filter(Boolean) as string[])];
@@ -902,11 +936,64 @@ async function hydrateAndSynthesizeCalls(
     const firmCases = call.companyId ? cases.filter((c) => c.company_hubspot_id === call.companyId) : [];
     const isCustomer = Boolean(activeSub || (company?.cases_lifetime ?? 0) > 0 || company?.signed_up_at);
 
+    const locParts = [cp.city, cp.state].map((s) => (s ?? "").trim()).filter(Boolean);
+    const firmLocation = locParts.length ? locParts.join(", ") : ((cp.address ?? "").trim() || null);
+    const empRaw = Number(cp.numberofemployees);
+    const firmEmployees = Number.isFinite(empRaw) && empRaw > 0 ? Math.round(empRaw) : null;
+
+    // Collect every known contact on this firm (HubSpot company contacts + Read.ai extracted attendees)
+    // so Claude immediately sees any Case Managers / Paralegals / Intake Leads already in our CRM.
+    const firmContacts: FirmContactHint[] = [];
+    const seenFirmContacts = new Set<string>();
+    const addFirmContact = (c: FirmContactHint) => {
+      const name = c.name.trim();
+      if (!name) return;
+      const key = `${name.toLowerCase()}|${(c.email ?? "").toLowerCase()}`;
+      if (seenFirmContacts.has(key)) return;
+      seenFirmContacts.add(key);
+      firmContacts.push({ ...c, name });
+    };
+    if (call.companyId) {
+      for (const ct of contactsByCompany.get(call.companyId) ?? []) {
+        const nm = [ct.first_name, ct.last_name].filter(Boolean).join(" ").trim();
+        if (!nm) continue;
+        addFirmContact({
+          name: nm,
+          title: (ct.properties?.jobtitle ?? "").trim() || null,
+          role: (ct.properties?.sw_contact_role ?? "").trim() || null,
+          email: normEmail(ct.email) || null,
+        });
+      }
+    }
+    for (const r of readaiRows) {
+      if (r.status === "skipped") continue;
+      if (
+        !(call.companyId && r.hubspot_company_id === call.companyId) &&
+        !(call.dealId && r.hubspot_deal_id === call.dealId)
+      ) continue;
+      const ex = (r.extracted ?? {}) as {
+        primary_contact?: { name?: string | null; role?: string | null; email?: string | null } | null;
+        other_firm_attendees?: { name?: string | null; role?: string | null; email?: string | null }[];
+      };
+      for (const att of [ex.primary_contact, ...(ex.other_firm_attendees ?? [])]) {
+        if (!att?.name) continue;
+        addFirmContact({
+          name: att.name,
+          title: att.role ?? null,
+          role: att.role ?? null,
+          email: normEmail(att.email) || null,
+        });
+      }
+    }
+
     return {
       call,
       firmName: company?.name ?? null,
       firmDomain: company?.domain ?? null,
+      firmLocation,
+      firmEmployees,
       firmSegment: company?.firm_segment ?? cp.sw_firm_segment ?? null,
+      firmContacts,
       cms: cp.sw_case_management_system ?? null,
       caseVolumeTier: cp.sw_case_volume_tier ?? dp.sw_case_volume_tier ?? null,
       estMonthlyCases: cp.sw_estimated_monthly_case_volume ?? dp.sw_estimated_monthly_case_volume ?? null,

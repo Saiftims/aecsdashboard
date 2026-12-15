@@ -16,6 +16,7 @@ import { normEmail, normPhone } from "@/lib/reconcile-contacts";
 import { selectAll, supabaseService } from "@/lib/supabase/server";
 import { runCallPrep } from "@/lib/sync/call-prep";
 import { pacificDateParts } from "@/lib/call-prep";
+import { extractCaseManagersFromContacts, inferFirmSizeBand } from "@/lib/firm-intel";
 import {
   activityReport,
   execOverview,
@@ -493,13 +494,34 @@ async function execGetFirmDossier(input: { company_id?: string; contact_id?: str
 
   const portalId = env.hubspotPortalId();
   const cp = company?.properties ?? {};
+  const locParts = [cp.city, cp.state].map((s) => (s ?? "").trim()).filter(Boolean);
+  const empNum = Number(cp.numberofemployees);
+  const employees = Number.isFinite(empNum) && empNum > 0 ? Math.round(empNum) : null;
+  const contactList = contacts.map((c) => ({
+    contact_id: c.hubspot_id,
+    name: [c.first_name, c.last_name].filter(Boolean).join(" ").trim() || null,
+    job_title: (c.properties?.jobtitle ?? "").trim() || null,
+    contact_role: (c.properties?.sw_contact_role ?? "").trim() || null,
+    email: c.email,
+    phone: c.properties?.phone ?? c.properties?.mobilephone ?? null,
+    owner: c.owner_id ? ownerMap.get(c.owner_id) ?? c.owner_id : null,
+  }));
+  const knownCaseManagers = extractCaseManagersFromContacts(
+    contactList
+      .filter((c) => c.name)
+      .map((c) => ({ name: c.name!, title: c.job_title, role: c.contact_role, email: c.email })),
+  );
   return {
     company: company
       ? {
         company_id: company.hubspot_id,
         name: company.name,
         domain: company.domain,
+        location: locParts.length ? locParts.join(", ") : ((cp.address ?? "").trim() || null),
+        employees,
+        inferred_size_band: inferFirmSizeBand(employees, company.firm_segment ?? cp.sw_firm_segment),
         segment: company.firm_segment,
+        known_case_managers: knownCaseManagers,
         cms: cp.sw_case_management_system ?? null,
         case_volume_tier: cp.sw_case_volume_tier ?? null,
         est_monthly_mva_cases: cp.sw_estimated_monthly_case_volume ?? null,
@@ -517,13 +539,7 @@ async function execGetFirmDossier(input: { company_id?: string; contact_id?: str
         dashboard_url: `${DASHBOARD_BASE}/firms/${company.hubspot_id}`,
       }
       : null,
-    contacts: contacts.map((c) => ({
-      contact_id: c.hubspot_id,
-      name: [c.first_name, c.last_name].filter(Boolean).join(" ").trim() || null,
-      email: c.email,
-      phone: c.properties?.phone ?? c.properties?.mobilephone ?? null,
-      owner: c.owner_id ? ownerMap.get(c.owner_id) ?? c.owner_id : null,
-    })),
+    contacts: contactList,
     deals: deals.map((d) => ({
       deal_id: d.hubspot_id,
       name: d.name,
@@ -1313,7 +1329,7 @@ Context on Silent Witness:
 How to operate:
 - ALWAYS call \`get_gtm_dashboard\` for ANY question about revenue (MTD or historical), MRR/ARR, monthly targets, MQLs, demos, new firms, case volume, CAC/LTV/payback/retention, rep activity, speed-to-lead, demos per qualified lead, Meta ad spend/CPL, cash/burn/runway/expenses, or dashboard health. NEVER try to estimate or manually sum revenue/MRR from partial rows in \`get_customer_behavior\` or HubSpot deals.
 - When asked about a specific firm or person, call \`search_crm\` first, then \`get_firm_dossier\` to get the full 360-degree record (Read.ai calls, live emails, Quo calls/SMS, tasks, cases, Stripe plan).
-- When asked to research a firm/attorney or when CRM info is thin, proactively use \`web_search\` so you bring real outside context (firm size, practice focus, verdicts, key partners).
+- When summarizing or researching ANY firm, proactively combine CRM data with \`web_search\` (firm website, About/Team/Staff pages, LinkedIn) to cover: (1) *who they are*, (2) *where they are based* (HQ + offices), (3) *type of practice* (Plaintiff PI / MVA / trucking / defense / etc.), (4) *general size* — *Small (1–10 staff)*, *Medium (11–50)*, or *Large (51+)* inferred from employee/attorney headcount with the evidence, and (5) *who the Case Managers are* (from CRM contacts + public team/LinkedIn pages; state clearly if none are publicly listed and never invent names).
 - Format replies cleanly for Slack mrkdwn: use *bold* (single asterisks, NOT **double**), bullet lists (•), and clickable Slack links (<url|label>). Keep answers tight, high-signal, and directly actionable.
 - Never claim you modified HubSpot/Stripe/Slack records — you are read-only for CRM data. Never output API keys or secrets.`;
 }

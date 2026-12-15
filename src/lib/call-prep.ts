@@ -6,6 +6,14 @@
  * layout is unit-tested in `tests/call-prep.test.ts`. */
 import { z } from "zod";
 import type { SlackBlock, SlackMessagePayload } from "@/lib/slack/client";
+import {
+  FirmIntelSchema,
+  fallbackFirmIntel,
+  formatFirmIntelSlackMrkdwn,
+  type FirmContactHint,
+  type FirmIntel,
+} from "@/lib/firm-intel";
+export type { FirmIntel };
 
 export const PREP_TIMEZONE = "America/Los_Angeles";
 export const PREP_TARGET_HOUR_PT = 7;
@@ -221,7 +229,10 @@ export interface CallDossier {
   call: ScheduledCall;
   firmName: string | null;
   firmDomain: string | null;
+  firmLocation?: string | null;
+  firmEmployees?: number | null;
   firmSegment: string | null;
+  firmContacts?: FirmContactHint[];
   cms: string | null;
   caseVolumeTier: string | null;
   estMonthlyCases: string | null;
@@ -279,6 +290,14 @@ export interface CallDossier {
 
 export const CallBriefingSchema = z.object({
   headline: z.string().min(1),
+  firmIntel: FirmIntelSchema.default({
+    whoTheyAre: null,
+    location: null,
+    practiceType: null,
+    sizeBand: "unknown",
+    sizeDetail: null,
+    caseManagers: [],
+  }),
   previousConversations: z.array(z.string()).default([]),
   emailExchanges: z.array(z.string()).default([]),
   objections: z.array(z.string()).default([]),
@@ -295,20 +314,30 @@ export interface PreparedCall {
 
 export const PREP_SYSTEM_PROMPT = `You prepare crisp, high-signal daily call briefings for Silent Witness sales and customer-success reps (personal-injury MVA AI case analysis — Solo $300/mo [2 cases], Boutique $500–700/mo [5 cases], Growth $1,000/mo [10 cases], $250/case transactional, $1,500 expert sign-off).
 
-Given the CRM, Read.ai transcript, email, Quo call/SMS, Meta ad, and product-usage dossier for ONE scheduled call today, answer with ONE JSON object and nothing else:
+Given the CRM, Read.ai transcript, email, Quo call/SMS, Meta ad, and product-usage dossier for ONE scheduled call today — PLUS live web search — answer with ONE JSON object and nothing else:
 {
-  "headline": string,                // <= 140 chars: call type + firm context (e.g. "Rebooked demo (no-show Dec 8) · ~35 MVA/mo · Filevine · Meta Rotator Cuff ad")
+  "headline": string,                // <= 140 chars: call type + firm context (e.g. "Rebooked demo (no-show Dec 8) · Medium PI firm · ~35 MVA/mo · Filevine")
+  "firmIntel": {
+    "whoTheyAre": string | null,     // 1-2 crisp sentences: who the firm is, positioning/reputation, and whether they are actually a PI law firm or something else
+    "location": string | null,       // HQ city & state + other offices if multi-office (e.g. "Pasadena, CA (also Los Angeles)")
+    "practiceType": string | null,   // Specific practice focus (e.g. "Plaintiff Personal Injury — MVA, trucking, catastrophic", "Insurance Defense", "Financial Services — not a PI firm")
+    "sizeBand": "small" | "medium" | "large" | "unknown", // Total headcount (attorneys + support staff): small = 1-10, medium = 11-50, large = 51+
+    "sizeDetail": string | null,     // Estimated headcount & how inferred (e.g. "~18 staff: 6 attorneys + ~12 support per team page / LinkedIn")
+    "caseManagers": string[]         // Named Case Managers (or Intake / Pre-Litigation Managers / Lead Paralegals who run case management) found in HubSpot contacts, prior calls, OR live web search (team/staff page, LinkedIn), formatted "Full Name (Title)". Empty array if none found — NEVER invent names.
+  },
   "previousConversations": string[], // 1–4 short bullets with dates summarizing prior Read.ai calls, Quo calls/SMS, and CRM notes; empty array if truly first live touch
   "emailExchanges": string[],        // 1–3 short bullets with dates/direction/subject/takeaway; empty array if no emails on record
   "objections": string[],            // 0–3 specific objections, price concerns, risks, or unanswered questions raised so far; empty array if none voiced
   "outstandingFollowUps": string[],  // 0–3 open/overdue tasks or promised next steps from prior calls/emails; empty array if none
-  "talkingPoints": string[]          // 2–4 concrete, tailored talking points/questions for THIS specific call (reference their CMS, volume, intake workflow, past objection, or product usage — never generic sales fluff)
+  "talkingPoints": string[]          // 2–4 concrete, tailored talking points/questions for THIS specific call (reference their CMS, volume, intake workflow, firm size/practice, past objection, or product usage — never generic sales fluff)
 }
 
 Rules:
-- NEVER invent facts, dates, quotes, or objections not present in the dossier.
+- ALWAYS research the firm via web_search (their website, About/Team/Staff/Attorneys pages, LinkedIn, legal directories) whenever who they are, location, practice type, employee headcount/size, or case managers are missing or unconfirmed in the CRM dossier.
+- Infer firm size from total employee count (attorneys + support staff): Small = 1–10, Medium = 11–50, Large = 51+. Always explain the headcount basis in sizeDetail.
+- NEVER invent facts, dates, quotes, objections, or staff/case-manager names not present in the dossier or web search results.
 - Keep every bullet scannable for Slack (<= 160 chars per bullet).
-- Highlight if this prospect previously no-showed, if they are already a paying customer / active user, or if a specific follow-up was promised and is overdue.`;
+- Highlight if this prospect previously no-showed, if they are already a paying customer / active user, if they do NOT appear to be a PI law firm, or if a specific follow-up was promised and is overdue.`;
 
 export function buildPrepPrompt(d: CallDossier): string {
   const c = d.call;
@@ -317,7 +346,7 @@ export function buildPrepPrompt(d: CallDossier): string {
     `Call: ${c.title} (${formatTimePt(c.startTime)}, source: ${c.source})`,
     `Host rep(s): ${c.hostNames.join(", ") || c.hostEmails.join(", ") || d.dealOwnerName || "unassigned"}`,
     `Attendee(s): ${who}`,
-    `Firm: ${d.firmName ?? "Unknown"}${d.firmDomain ? ` (${d.firmDomain})` : ""}${d.firmSegment ? ` · segment: ${d.firmSegment}` : ""}`,
+    `Firm: ${d.firmName ?? "Unknown"}${d.firmDomain ? ` (${d.firmDomain})` : ""}${d.firmLocation ? ` · location: ${d.firmLocation}` : ""}${d.firmEmployees ? ` · HubSpot employees: ${d.firmEmployees}` : ""}${d.firmSegment ? ` · segment: ${d.firmSegment}` : ""}`,
     `Deal: ${d.dealName ?? "None"}${d.dealStage ? ` · stage: ${d.dealStage}` : ""}${d.previousDemoOutcome ? ` · prior demo outcome: ${d.previousDemoOutcome}` : ""}`,
   ];
   const firmFacts = [
@@ -328,6 +357,12 @@ export function buildPrepPrompt(d: CallDossier): string {
     d.metaAd ? `Meta ad: ${d.metaAd}` : null,
   ].filter(Boolean);
   if (firmFacts.length) lines.push(`Firm profile: ${firmFacts.join(" | ")}`);
+  if (d.firmContacts && d.firmContacts.length) {
+    lines.push("Known firm contacts in CRM / past calls:");
+    for (const fc of d.firmContacts.slice(0, 15)) {
+      lines.push(`  - ${fc.name}${fc.title ? ` | title: ${fc.title}` : ""}${fc.role ? ` | role: ${fc.role}` : ""}${fc.email ? ` <${fc.email}>` : ""}`);
+    }
+  }
 
   if (Object.keys(d.metaAnswers).length) {
     lines.push("Meta form answers: " + Object.entries(d.metaAnswers).map(([k, v]) => `${k}=${v}`).join("; "));
@@ -421,6 +456,14 @@ export function fallbackBriefing(d: CallDossier): CallBriefing {
 
   return {
     headline: headlineParts.join(" · ") || "Scheduled sales call",
+    firmIntel: fallbackFirmIntel({
+      firmName: d.firmName,
+      firmDomain: d.firmDomain,
+      firmLocation: d.firmLocation ?? null,
+      firmEmployees: d.firmEmployees ?? null,
+      firmSegment: d.firmSegment,
+      contacts: d.firmContacts ?? [],
+    }),
     previousConversations,
     emailExchanges,
     objections,
@@ -504,6 +547,8 @@ function callBlocks(pc: PreparedCall, showHosts: boolean): SlackBlock[] {
     `_${esc(b.headline)}_`,
   ].filter(Boolean).join("\n");
 
+  const firmIntelMrkdwn = formatFirmIntelSlackMrkdwn(b.firmIntel);
+
   const section1 = [
     `*Previous conversations*\n${bulletList(b.previousConversations, "No prior calls or notes on record.")}`,
     `*Email exchanges*\n${bulletList(b.emailExchanges, "No email exchanges on record.")}`,
@@ -518,6 +563,7 @@ function callBlocks(pc: PreparedCall, showHosts: boolean): SlackBlock[] {
   const blocks: SlackBlock[] = [
     { type: "divider" },
     { type: "section", text: { type: "mrkdwn", text: headerMrkdwn.slice(0, 2900) } },
+    { type: "section", text: { type: "mrkdwn", text: firmIntelMrkdwn.slice(0, 2900) } },
     { type: "section", text: { type: "mrkdwn", text: section1.slice(0, 2900) } },
     { type: "section", text: { type: "mrkdwn", text: section2.slice(0, 2900) } },
   ];
