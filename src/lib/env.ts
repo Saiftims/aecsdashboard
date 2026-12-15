@@ -25,6 +25,15 @@ export const env = {
   posthogProjectId: () => clean("POSTHOG_PROJECT_ID"),
   posthogHost: () => clean("POSTHOG_HOST") || "https://us.posthog.com",
   slackWebhookUrl: () => clean("SLACK_WEBHOOK_URL"),
+  /** Slack Bot token (`xoxb-...`) with `chat:write`, `users:read`, `users:read.email`
+   * so daily call-prep can DM each rep individually and post to a channel ID. */
+  slackBotToken: () => clean("SLACK_BOT_TOKEN"),
+  /** Optional Slack channel ID (e.g. `C0123456789`) for the combined daily
+   * call-prep digest when using `SLACK_BOT_TOKEN`. */
+  slackCallPrepChannelId: () => clean("SLACK_CALL_PREP_CHANNEL_ID"),
+  /** Optional dedicated webhook for the combined call-prep channel digest;
+   * falls back to `SLACK_WEBHOOK_URL` (#sales) when unset. */
+  slackCallPrepWebhookUrl: () => clean("SLACK_CALL_PREP_WEBHOOK_URL") || clean("SLACK_WEBHOOK_URL"),
   cronSecret: () => clean("CRON_SECRET"),
   /** Bearer token the investor data room presents to GET /api/investor. */
   investorFeedToken: () => clean("INVESTOR_FEED_TOKEN"),

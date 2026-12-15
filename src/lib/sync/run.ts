@@ -25,7 +25,7 @@ export type SyncKind =
   | "reconcile_contacts" | "reconcile_contacts_full";
 
 /** Kinds recorded in `sync_runs` that are not run by `runSync` itself. */
-export type RecordedKind = SyncKind | "cases_probe";
+export type RecordedKind = SyncKind | "cases_probe" | "call_prep";
 
 type Sb = ReturnType<typeof supabaseService>;
 
@@ -62,7 +62,7 @@ async function slack(text: string) {
  * fortnight to 2026-10-25 was a vendor 502/504 that recovered on the next
  * run, and each one woke the owner (owner, 2026-10-25: "i see this error in
  * slack why?"). */
-async function alertOnEdge(sb: Sb, kind: RecordedKind, runId: number | null, status: "ok" | "error", error?: string) {
+export async function alertOnEdge(sb: Sb, kind: RecordedKind, runId: number | null, status: "ok" | "error", error?: string) {
   if (!env.slackWebhookUrl()) return;
   const [p1, p2] = await previousStatuses(sb, kind, runId).catch(() => [] as ("ok" | "error")[]);
   if (status === "error" && p1 === "error" && p2 !== "error") {
