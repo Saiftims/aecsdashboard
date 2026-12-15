@@ -28,6 +28,9 @@ export const env = {
   /** Slack Bot token (`xoxb-...`) with `chat:write`, `users:read`, `users:read.email`
    * so daily call-prep can DM each rep individually and post to a channel ID. */
   slackBotToken: () => clean("SLACK_BOT_TOKEN"),
+  /** Slack App Signing Secret (Basic Information -> App Credentials) used to
+   * verify HMAC-SHA256 signatures on incoming `/api/webhooks/slack` events. */
+  slackSigningSecret: () => clean("SLACK_SIGNING_SECRET"),
   /** Optional Slack channel ID (e.g. `C0123456789`) for the combined daily
    * call-prep digest when using `SLACK_BOT_TOKEN`. */
   slackCallPrepChannelId: () => clean("SLACK_CALL_PREP_CHANNEL_ID"),

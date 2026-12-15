@@ -1,0 +1,889 @@
+/** Interactive, fully agentic Slack assistant for Silent Witness sales & CS reps.
+ *
+ * Runs an autonomous multi-turn Claude (`claude-sonnet-5-5`) tool-calling loop
+ * over ALL live Silent Witness data + live web search (`web_search_20250305`):
+ *   - HubSpot CRM (companies, contacts, deals, open/overdue tasks, notes, LIVE emails)
+ *   - Read.ai call recordings (summaries, transcripts, objections, key questions, next steps)
+ *   - Quo calls & SMS threads
+ *   - Customer behavior (Stripe plans/renewals/allowances, submitted cases, signups, old vs new UI)
+ *   - Calendly + HubSpot daily call prep on demand
+ *   - Live web research on any prospect firm, attorney, or topic
+ *
+ * Strictly READ-ONLY: zero CRM/DB writes or deletes can ever be triggered. */
+import { env } from "@/lib/env";
+import { hsAssociationsBatch, hsRequest, type HsObject } from "@/lib/hubspot/client";
+import { normEmail, normPhone } from "@/lib/reconcile-contacts";
+import { selectAll, supabaseService } from "@/lib/supabase/server";
+import { runCallPrep } from "@/lib/sync/call-prep";
+import { pacificDateParts } from "@/lib/call-prep";
+
+const DASHBOARD_BASE = "https://gtm-dashboard-fawn.vercel.app";
+const MAX_TOOL_ROUNDS = 8;
+
+export interface AssistantMessage {
+  role: "user" | "assistant";
+  content: string;
+}
+
+export interface AssistantInput {
+  question: string;
+  history?: AssistantMessage[];
+  askerName?: string | null;
+  askerEmail?: string | null;
+}
+
+export interface AssistantResult {
+  reply: string;
+  toolsUsed: string[];
+  rounds: number;
+}
+
+/** Strip leading `<@U12345>` Slack bot mentions from an incoming message. */
+export function stripBotMentions(text: string): string {
+  return text.replace(/<@[A-Z0-9]+>/g, "").replace(/\s+/g, " ").trim();
+}
+
+function stripHtml(raw: string | null | undefined): string {
+  return (raw ?? "")
+    .replace(/<style[\s\S]*?<\/style>/gi, " ")
+    .replace(/<script[\s\S]*?<\/script>/gi, " ")
+    .replace(/<[^>]+>/g, " ")
+    .replace(/&nbsp;/gi, " ")
+    .replace(/&amp;/gi, "&")
+    .replace(/&lt;/gi, "<")
+    .replace(/&gt;/gi, ">")
+    .replace(/&#39;/gi, "'")
+    .replace(/&quot;/gi, '"')
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+// ---------------------------------------------------------------------------
+// Tool definitions exposed to Claude
+// ---------------------------------------------------------------------------
+const TOOLS = [
+  { type: "web_search_20250305", name: "web_search", max_uses: 5 },
+  {
+    name: "search_crm",
+    description: "Search HubSpot companies (firms), contacts, and deals by firm name, person name, email, domain, phone, stage, or rep name. Start here when a rep asks about a specific firm, prospect, customer, or person.",
+    input_schema: {
+      type: "object",
+      properties: {
+        query: { type: "string", description: "Firm name, contact name, email, domain, phone, or keyword (e.g. 'Pius Joseph', 'Avrek', 'filevine', 'gmail')." },
+        limit: { type: "number", description: "Max matches per object type (default 10, max 25)." },
+      },
+      required: ["query"],
+    },
+  },
+  {
+    name: "get_firm_dossier",
+    description: "Fetch the complete 360-degree dossier for one firm (by HubSpot company_id) or contact (by email or contact_id): HubSpot company profile (CMS, intake setup, volume, segment), deals, contacts, Stripe subscription & renewal, submitted cases, Read.ai calls (summaries, objections, key questions, next steps), LIVE HubSpot email exchanges, Quo calls & SMS messages, Meta ad/form answers, open tasks, and HubSpot/Dashboard links.",
+    input_schema: {
+      type: "object",
+      properties: {
+        company_id: { type: "string", description: "HubSpot company ID (preferred if known from search_crm)." },
+        contact_id: { type: "string", description: "HubSpot contact ID if company_id is unknown." },
+        email: { type: "string", description: "Contact email address if IDs are unknown." },
+      },
+    },
+  },
+  {
+    name: "search_calls_and_questions",
+    description: "Search across all Read.ai call recordings (summaries, transcripts, customer key questions, price objections, action items, next steps), Quo SMS threads, and HubSpot notes. Use this to answer questions like 'what objections came up this month?', 'what do customers ask about Filevine?', 'what did X say about pricing?', or 'show recent calls mentioning expert sign-off'.",
+    input_schema: {
+      type: "object",
+      properties: {
+        query: { type: "string", description: "Topic, keyword, firm name, CMS, or objection phrase (or empty string to list most recent recorded calls)." },
+        days_back: { type: "number", description: "Lookback window in days (default 60, max 365)." },
+        limit: { type: "number", description: "Max results per source (default 12, max 25)." },
+      },
+    },
+  },
+  {
+    name: "get_customer_behavior",
+    description: "Query live customer product usage and billing behavior: active Stripe subscribers (plan, renewal date, cases submitted in last 30d & lifetime), at-risk/quiet customers, recent submitted cases, recent app signups, or old-vs-new UI & port-review status.",
+    input_schema: {
+      type: "object",
+      properties: {
+        view: {
+          type: "string",
+          enum: ["subscribers", "recent_cases", "recent_signups", "at_risk", "ui_migration"],
+          description: "Which customer behavior view to pull.",
+        },
+        days_back: { type: "number", description: "Window in days for recent_cases / recent_signups (default 30)." },
+        limit: { type: "number", description: "Max rows to return (default 25, max 60)." },
+      },
+      required: ["view"],
+    },
+  },
+  {
+    name: "get_pipeline_and_tasks",
+    description: "Query HubSpot sales pipeline: upcoming demos, recent demo no-shows to chase, open/overdue follow-up tasks, or deals in a specific stage or owned by a rep.",
+    input_schema: {
+      type: "object",
+      properties: {
+        view: {
+          type: "string",
+          enum: ["upcoming_demos", "demo_noshows", "open_tasks", "deals_by_stage"],
+          description: "Which pipeline slice to inspect.",
+        },
+        owner_name_or_email: { type: "string", description: "Optional filter by rep name or email (e.g. 'Chris', 'Alex', 'Nick')." },
+        stage: { type: "string", description: "Optional stage label substring when view='deals_by_stage' (e.g. 'Demo Scheduled', 'MQL', 'Attempting Contact', 'Closed Won')." },
+        limit: { type: "number", description: "Max rows (default 25, max 50)." },
+      },
+      required: ["view"],
+    },
+  },
+  {
+    name: "get_daily_call_prep",
+    description: "Run the live daily call-prep schedule lookup (Calendly bookings + HubSpot meetings) for today or a specific Pacific date YYYY-MM-DD, returning full briefings for scheduled calls.",
+    input_schema: {
+      type: "object",
+      properties: {
+        date: { type: "string", description: "Optional YYYY-MM-DD in America/Los_Angeles (defaults to today)." },
+      },
+    },
+  },
+] as const;
+
+// ---------------------------------------------------------------------------
+// Tool executors (strictly read-only)
+// ---------------------------------------------------------------------------
+interface CoRow {
+  hubspot_id: string;
+  name: string | null;
+  domain: string | null;
+  firm_segment: string | null;
+  signed_up_at: string | null;
+  first_case_at: string | null;
+  last_case_at: string | null;
+  cases_lifetime: number | null;
+  cases_30d: number | null;
+  health_category: string | null;
+  risk_flags: string[] | null;
+  properties: Record<string, string | null> | null;
+}
+
+interface CtRow {
+  hubspot_id: string;
+  email: string | null;
+  first_name: string | null;
+  last_name: string | null;
+  company_hubspot_id: string | null;
+  owner_id: string | null;
+  properties: Record<string, string | null> | null;
+}
+
+interface DealRow {
+  hubspot_id: string;
+  name: string | null;
+  stage: string | null;
+  stage_label: string | null;
+  owner_id: string | null;
+  amount: number | null;
+  company_hubspot_id: string | null;
+  primary_contact_id: string | null;
+  hs_created_at: string | null;
+  hs_updated_at: string | null;
+  properties: Record<string, string | null> | null;
+}
+
+interface OwnerRow {
+  owner_id: string;
+  email: string | null;
+  first_name: string | null;
+  last_name: string | null;
+}
+
+function ownerLabel(o: OwnerRow | undefined): string | null {
+  if (!o) return null;
+  return [o.first_name, o.last_name].filter(Boolean).join(" ").trim() || o.email || null;
+}
+
+async function execSearchCrm(input: { query?: string; limit?: number }) {
+  const q = String(input.query ?? "").trim().toLowerCase();
+  const limit = Math.min(Math.max(Number(input.limit) || 10, 1), 25);
+  if (!q) return { error: "Provide a non-empty search query." };
+  const digits = q.replace(/\D/g, "");
+
+  const [companies, contacts, deals, owners] = await Promise.all([
+    selectAll<CoRow>("companies", "hubspot_id, name, domain, firm_segment, signed_up_at, cases_lifetime, cases_30d, health_category, properties", "hubspot_id"),
+    selectAll<CtRow>("contacts", "hubspot_id, email, first_name, last_name, company_hubspot_id, owner_id, properties", "hubspot_id"),
+    selectAll<DealRow>("deals", "hubspot_id, name, stage_label, owner_id, company_hubspot_id, primary_contact_id, hs_updated_at, properties", "hubspot_id"),
+    selectAll<OwnerRow>("crm_owners", "owner_id, email, first_name, last_name", "owner_id"),
+  ]);
+  const ownerMap = new Map(owners.map((o) => [o.owner_id, ownerLabel(o)]));
+
+  const tokens = q.split(/\s+/).filter(Boolean);
+  const matchesAll = (hay: string) => tokens.every((t) => hay.includes(t));
+
+  const matchedCos = companies
+    .filter((c) => {
+      const hay = `${c.name ?? ""} ${c.domain ?? ""} ${c.properties?.sw_case_management_system ?? ""} ${c.hubspot_id}`.toLowerCase();
+      return matchesAll(hay);
+    })
+    .slice(0, limit)
+    .map((c) => ({
+      company_id: c.hubspot_id,
+      name: c.name,
+      domain: c.domain,
+      segment: c.firm_segment,
+      cms: c.properties?.sw_case_management_system ?? null,
+      cases_lifetime: c.cases_lifetime ?? 0,
+      cases_30d: c.cases_30d ?? 0,
+      signed_up_at: c.signed_up_at?.slice(0, 10) ?? null,
+      health: c.health_category,
+      dashboard_url: `${DASHBOARD_BASE}/firms/${c.hubspot_id}`,
+    }));
+
+  const matchedCts = contacts
+    .filter((c) => {
+      const hay = `${c.first_name ?? ""} ${c.last_name ?? ""} ${c.email ?? ""} ${c.properties?.hs_additional_emails ?? ""} ${c.properties?.company ?? ""} ${c.hubspot_id}`.toLowerCase();
+      if (matchesAll(hay)) return true;
+      if (digits.length >= 7) {
+        const ph = `${c.properties?.phone ?? ""} ${c.properties?.mobilephone ?? ""}`.replace(/\D/g, "");
+        return ph.includes(digits);
+      }
+      return false;
+    })
+    .slice(0, limit)
+    .map((c) => ({
+      contact_id: c.hubspot_id,
+      name: [c.first_name, c.last_name].filter(Boolean).join(" ").trim() || null,
+      email: c.email,
+      phone: c.properties?.phone ?? c.properties?.mobilephone ?? null,
+      company_id: c.company_hubspot_id,
+      owner: c.owner_id ? ownerMap.get(c.owner_id) ?? c.owner_id : null,
+    }));
+
+  const matchedDeals = deals
+    .filter((d) => {
+      const hay = `${d.name ?? ""} ${d.stage_label ?? ""} ${d.properties?.sw_meta_ad ?? ""} ${d.hubspot_id}`.toLowerCase();
+      return matchesAll(hay);
+    })
+    .sort((a, b) => (b.hs_updated_at ?? "").localeCompare(a.hs_updated_at ?? ""))
+    .slice(0, limit)
+    .map((d) => ({
+      deal_id: d.hubspot_id,
+      name: d.name,
+      stage: d.stage_label,
+      owner: d.owner_id ? ownerMap.get(d.owner_id) ?? d.owner_id : null,
+      company_id: d.company_hubspot_id,
+      demo_date: d.properties?.sw_demo_date?.slice(0, 10) ?? null,
+      demo_outcome: d.properties?.sw_demo_outcome ?? null,
+      meta_ad: d.properties?.sw_meta_ad ?? null,
+    }));
+
+  return { companies: matchedCos, contacts: matchedCts, deals: matchedDeals };
+}
+
+async function execGetFirmDossier(input: { company_id?: string; contact_id?: string; email?: string }) {
+  const sb = supabaseService();
+  let companyId = (input.company_id ?? "").trim() || null;
+  let contactId = (input.contact_id ?? "").trim() || null;
+  const emailIn = normEmail(input.email);
+
+  if (!companyId && (contactId || emailIn)) {
+    const q = contactId
+      ? sb.from("contacts").select("hubspot_id, company_hubspot_id, email").eq("hubspot_id", contactId).maybeSingle()
+      : sb.from("contacts").select("hubspot_id, company_hubspot_id, email").ilike("email", emailIn).maybeSingle();
+    const { data: ct } = await q;
+    if (ct) {
+      contactId = ct.hubspot_id as string;
+      companyId = (ct.company_hubspot_id as string | null) ?? null;
+    }
+  }
+
+  if (!companyId && !contactId) {
+    return { error: "Could not resolve a company or contact. Try search_crm first to get a company_id or contact_id." };
+  }
+
+  const [coRes, ctRes, dealsRes, owners] = await Promise.all([
+    companyId
+      ? sb.from("companies").select("hubspot_id, name, domain, firm_segment, signed_up_at, first_case_at, last_case_at, cases_lifetime, cases_30d, health_category, risk_flags, properties").eq("hubspot_id", companyId).maybeSingle()
+      : Promise.resolve({ data: null }),
+    companyId
+      ? sb.from("contacts").select("hubspot_id, email, first_name, last_name, company_hubspot_id, owner_id, properties").eq("company_hubspot_id", companyId).limit(30)
+      : sb.from("contacts").select("hubspot_id, email, first_name, last_name, company_hubspot_id, owner_id, properties").eq("hubspot_id", contactId!).limit(1),
+    companyId
+      ? sb.from("deals").select("hubspot_id, name, stage_label, owner_id, amount, company_hubspot_id, primary_contact_id, hs_created_at, hs_updated_at, properties").eq("company_hubspot_id", companyId).order("hs_updated_at", { ascending: false }).limit(15)
+      : sb.from("deals").select("hubspot_id, name, stage_label, owner_id, amount, company_hubspot_id, primary_contact_id, hs_created_at, hs_updated_at, properties").eq("primary_contact_id", contactId!).order("hs_updated_at", { ascending: false }).limit(15),
+    selectAll<OwnerRow>("crm_owners", "owner_id, email, first_name, last_name", "owner_id"),
+  ]);
+
+  const ownerMap = new Map(owners.map((o) => [o.owner_id, ownerLabel(o)]));
+  const company = coRes.data as CoRow | null;
+  const contacts = (ctRes.data ?? []) as CtRow[];
+  const deals = (dealsRes.data ?? []) as DealRow[];
+  const contactIds = contacts.map((c) => c.hubspot_id);
+  const dealIds = deals.map((d) => d.hubspot_id);
+  const emails = [...new Set([...contacts.map((c) => normEmail(c.email)), emailIn].filter(Boolean))];
+  const phones = [...new Set(contacts.flatMap((c) => [normPhone(c.properties?.phone), normPhone(c.properties?.mobilephone)]).filter(Boolean))];
+  const e164Phones = phones.map((p) => (p.startsWith("+") ? p : `+${p}`));
+
+  const actOr = [
+    companyId ? `company_hubspot_id.eq.${companyId}` : null,
+    contactIds.length ? `contact_hubspot_id.in.(${contactIds.join(",")})` : null,
+    dealIds.length ? `deal_hubspot_id.in.(${dealIds.join(",")})` : null,
+  ].filter(Boolean);
+
+  const [actsRes, readaiRes, subsRes, casesRes, quoCallsRes, quoMsgsRes, metaRes, hsEmailIds] = await Promise.all([
+    actOr.length
+      ? sb.from("activities").select("kind, subject, body, outcome, activity_type, occurred_at, due_at, completed").or(actOr.join(",")).order("occurred_at", { ascending: false }).limit(60)
+      : Promise.resolve({ data: [] }),
+    sb.from("readai_meetings").select("session_id, title, started_at, report_url, status, participants, extracted, raw, hubspot_company_id, hubspot_deal_id, hubspot_contact_ids").neq("status", "skipped").order("started_at", { ascending: false }).limit(250),
+    companyId
+      ? sb.from("stripe_subscriptions").select("plan_name, status, billed_cents, amount_cents, current_period_end, cancel_at_period_end").eq("company_hubspot_id", companyId)
+      : Promise.resolve({ data: [] }),
+    companyId
+      ? sb.from("cases").select("case_id, case_name, submitted_date, case_status, source").eq("company_hubspot_id", companyId).order("submitted_date", { ascending: false }).limit(20)
+      : Promise.resolve({ data: [] }),
+    e164Phones.length
+      ? sb.from("quo_calls").select("direction, status, duration_sec, participant, created_at").in("participant", e164Phones).order("created_at", { ascending: false }).limit(15)
+      : Promise.resolve({ data: [] }),
+    e164Phones.length
+      ? sb.from("quo_messages").select("direction, body, participant, created_at").in("participant", e164Phones).order("created_at", { ascending: false }).limit(20)
+      : Promise.resolve({ data: [] }),
+    emails.length
+      ? sb.from("meta_leads").select("email, ad_name, campaign_name, answers, created_time").in("email", emails).order("created_time", { ascending: false }).limit(10)
+      : Promise.resolve({ data: [] }),
+    (async () => {
+      const ids = new Set<string>();
+      const [a, b, c] = await Promise.all([
+        contactIds.length ? hsAssociationsBatch("contacts", "emails", contactIds.slice(0, 15)) : Promise.resolve({ ok: true, map: new Map<string, string[]>() }),
+        dealIds.length ? hsAssociationsBatch("deals", "emails", dealIds.slice(0, 10)) : Promise.resolve({ ok: true, map: new Map<string, string[]>() }),
+        companyId ? hsAssociationsBatch("companies", "emails", [companyId]) : Promise.resolve({ ok: true, map: new Map<string, string[]>() }),
+      ]);
+      for (const m of [a.map, b.map, c.map]) for (const arr of m.values()) for (const id of arr.slice(-10)) ids.add(id);
+      return [...ids].slice(0, 15);
+    })(),
+  ]);
+
+  // Batch read live HubSpot emails for this firm
+  let recentEmails: { date: string; direction: string; subject: string | null; snippet: string }[] = [];
+  if (hsEmailIds.length) {
+    try {
+      const r = await hsRequest<{ results?: HsObject[] }>("POST", "/crm/v3/objects/emails/batch/read", {
+        properties: ["hs_timestamp", "hs_email_subject", "hs_email_direction", "hs_email_text", "hs_email_html"],
+        inputs: hsEmailIds.map((id) => ({ id })),
+      });
+      recentEmails = (r.results ?? [])
+        .map((obj) => {
+          const p = obj.properties ?? {};
+          const ts = p.hs_timestamp ? (/^\d+$/.test(p.hs_timestamp) ? Number(p.hs_timestamp) : Date.parse(p.hs_timestamp)) : 0;
+          const dir = (p.hs_email_direction ?? "").toUpperCase().includes("INCOMING") ? "inbound" : "outbound";
+          const txt = (p.hs_email_text ?? "").trim() || stripHtml(p.hs_email_html);
+          return {
+            ts: Number.isFinite(ts) ? ts : 0,
+            date: Number.isFinite(ts) && ts > 0 ? new Date(ts).toISOString().slice(0, 10) : "unknown",
+            direction: dir,
+            subject: (p.hs_email_subject ?? "").trim() || null,
+            snippet: txt.replace(/\s+/g, " ").slice(0, 260),
+          };
+        })
+        .sort((a, b) => b.ts - a.ts)
+        .slice(0, 10)
+        .map(({ date, direction, subject, snippet }) => ({ date, direction, subject, snippet }));
+    } catch {
+      recentEmails = [];
+    }
+  }
+
+  const emailSet = new Set(emails);
+  const cidSet = new Set(contactIds);
+  const didSet = new Set(dealIds);
+  type RawReadAi = {
+    title: string | null; started_at: string | null; report_url: string | null;
+    participants: { email?: string | null }[] | null;
+    extracted: Record<string, unknown> | null;
+    raw: { action_items?: { text?: string }[]; key_questions?: { text?: string }[] } | null;
+    hubspot_company_id: string | null; hubspot_deal_id: string | null; hubspot_contact_ids: string[] | null;
+  };
+  const readaiCalls = ((readaiRes.data ?? []) as RawReadAi[])
+    .filter((r) =>
+      (companyId && r.hubspot_company_id === companyId) ||
+      (r.hubspot_deal_id && didSet.has(r.hubspot_deal_id)) ||
+      (r.hubspot_contact_ids ?? []).some((id) => cidSet.has(id)) ||
+      (r.participants ?? []).some((p) => emailSet.has(normEmail(p.email))),
+    )
+    .slice(0, 6)
+    .map((r) => ({
+      date: r.started_at?.slice(0, 10) ?? null,
+      title: r.title,
+      summary: (r.extracted?.summary as string | undefined) ?? null,
+      price_concerns: (r.extracted?.price_concerns as string | undefined) ?? null,
+      next_step: (r.extracted?.next_step as string | undefined) ?? null,
+      plan_discussed: (r.extracted?.plan_discussed as string | undefined) ?? null,
+      action_items: (r.raw?.action_items ?? []).map((a) => a.text).filter(Boolean).slice(0, 5),
+      key_questions: (r.raw?.key_questions ?? []).map((q) => q.text).filter(Boolean).slice(0, 5),
+      report_url: r.report_url,
+    }));
+
+  const acts = (actsRes.data ?? []) as { kind: string; subject: string | null; body: string | null; outcome: string | null; activity_type: string | null; occurred_at: string | null; due_at: string | null; completed: boolean | null }[];
+  const openTasks = acts
+    .filter((a) => a.kind === "task" && !a.completed)
+    .slice(0, 10)
+    .map((t) => ({ due_at: t.due_at?.slice(0, 10) ?? null, subject: t.subject, body: stripHtml(t.body).slice(0, 180) }));
+  const recentNotesAndTouches = acts
+    .filter((a) => a.kind !== "task")
+    .slice(0, 12)
+    .map((a) => ({
+      date: a.occurred_at?.slice(0, 10) ?? null,
+      kind: a.activity_type || a.kind,
+      subject: a.subject,
+      body: stripHtml(a.body).slice(0, 220),
+    }));
+
+  const portalId = env.hubspotPortalId();
+  const cp = company?.properties ?? {};
+  return {
+    company: company
+      ? {
+        company_id: company.hubspot_id,
+        name: company.name,
+        domain: company.domain,
+        segment: company.firm_segment,
+        cms: cp.sw_case_management_system ?? null,
+        case_volume_tier: cp.sw_case_volume_tier ?? null,
+        est_monthly_mva_cases: cp.sw_estimated_monthly_case_volume ?? null,
+        intake_handled_by: cp.sw_intake_handled_by ?? null,
+        intake_tools: cp.sw_intake_tools ?? null,
+        intake_notes: cp.sw_intake_notes ?? null,
+        signed_up_at: company.signed_up_at?.slice(0, 10) ?? null,
+        first_case_at: company.first_case_at?.slice(0, 10) ?? null,
+        last_case_at: company.last_case_at?.slice(0, 10) ?? null,
+        cases_lifetime: company.cases_lifetime ?? 0,
+        cases_30d: company.cases_30d ?? 0,
+        health: company.health_category,
+        risk_flags: company.risk_flags ?? [],
+        hubspot_url: `https://app.hubspot.com/contacts/${portalId}/record/0-2/${company.hubspot_id}`,
+        dashboard_url: `${DASHBOARD_BASE}/firms/${company.hubspot_id}`,
+      }
+      : null,
+    contacts: contacts.map((c) => ({
+      contact_id: c.hubspot_id,
+      name: [c.first_name, c.last_name].filter(Boolean).join(" ").trim() || null,
+      email: c.email,
+      phone: c.properties?.phone ?? c.properties?.mobilephone ?? null,
+      owner: c.owner_id ? ownerMap.get(c.owner_id) ?? c.owner_id : null,
+    })),
+    deals: deals.map((d) => ({
+      deal_id: d.hubspot_id,
+      name: d.name,
+      stage: d.stage_label,
+      owner: d.owner_id ? ownerMap.get(d.owner_id) ?? d.owner_id : null,
+      demo_date: d.properties?.sw_demo_date?.slice(0, 10) ?? null,
+      demo_outcome: d.properties?.sw_demo_outcome ?? null,
+      meta_ad: d.properties?.sw_meta_ad ?? null,
+      hubspot_url: `https://app.hubspot.com/contacts/${portalId}/record/0-3/${d.hubspot_id}`,
+    })),
+    subscriptions: subsRes.data ?? [],
+    recent_cases: (casesRes.data ?? []).slice(0, 10),
+    readai_calls: readaiCalls,
+    recent_emails: recentEmails,
+    recent_notes_and_touches: recentNotesAndTouches,
+    quo_calls: quoCallsRes.data ?? [],
+    quo_sms: quoMsgsRes.data ?? [],
+    meta_leads: metaRes.data ?? [],
+    open_tasks: openTasks,
+  };
+}
+
+async function execSearchCallsAndQuestions(input: { query?: string; days_back?: number; limit?: number }) {
+  const sb = supabaseService();
+  const q = String(input.query ?? "").trim().toLowerCase();
+  const days = Math.min(Math.max(Number(input.days_back) || 60, 1), 365);
+  const limit = Math.min(Math.max(Number(input.limit) || 12, 1), 25);
+  const sinceIso = new Date(Date.now() - days * 86_400_000).toISOString();
+
+  const [readaiRes, smsRes] = await Promise.all([
+    sb.from("readai_meetings")
+      .select("title, started_at, report_url, status, extracted, raw, hubspot_company_id")
+      .neq("status", "skipped")
+      .gte("started_at", sinceIso)
+      .order("started_at", { ascending: false })
+      .limit(200),
+    q
+      ? sb.from("quo_messages")
+        .select("direction, body, participant, created_at")
+        .gte("created_at", sinceIso)
+        .ilike("body", `%${q}%`)
+        .order("created_at", { ascending: false })
+        .limit(limit)
+      : Promise.resolve({ data: [] }),
+  ]);
+
+  const tokens = q.split(/\s+/).filter(Boolean);
+  type RawMeeting = {
+    title: string | null;
+    started_at: string | null;
+    report_url: string | null;
+    extracted: Record<string, unknown> | null;
+    raw: { summary?: string; action_items?: { text?: string }[]; key_questions?: { text?: string }[]; transcript?: { speaker_blocks?: { words?: string }[] } } | null;
+    hubspot_company_id: string | null;
+  };
+  const matchedCalls = ((readaiRes.data ?? []) as RawMeeting[])
+    .filter((m) => {
+      if (!tokens.length) return true;
+      const ex = m.extracted ?? {};
+      const blob = [
+        m.title,
+        ex.firm_name,
+        ex.summary,
+        ex.price_concerns,
+        ex.next_step,
+        ex.case_management_system,
+        ex.intake_notes,
+        ex.intake_tools,
+        m.raw?.summary,
+        ...(m.raw?.key_questions ?? []).map((x) => x.text),
+        ...(m.raw?.action_items ?? []).map((x) => x.text),
+      ].filter(Boolean).join(" ").toLowerCase();
+      if (tokens.every((t) => blob.includes(t))) return true;
+      // Fallback: check transcript text when metadata didn't match
+      const transcript = (m.raw?.transcript?.speaker_blocks ?? []).map((b) => b.words ?? "").join(" ").toLowerCase();
+      return tokens.every((t) => transcript.includes(t));
+    })
+    .slice(0, limit)
+    .map((m) => ({
+      date: m.started_at?.slice(0, 10) ?? null,
+      title: m.title,
+      firm_name: (m.extracted?.firm_name as string | undefined) ?? null,
+      company_id: m.hubspot_company_id,
+      summary: (m.extracted?.summary as string | undefined) ?? m.raw?.summary ?? null,
+      price_concerns: (m.extracted?.price_concerns as string | undefined) ?? null,
+      cms: (m.extracted?.case_management_system as string | undefined) ?? null,
+      next_step: (m.extracted?.next_step as string | undefined) ?? null,
+      key_questions: (m.raw?.key_questions ?? []).map((x) => x.text).filter(Boolean).slice(0, 5),
+      action_items: (m.raw?.action_items ?? []).map((x) => x.text).filter(Boolean).slice(0, 4),
+      report_url: m.report_url,
+    }));
+
+  return { readai_calls: matchedCalls, matching_sms: smsRes.data ?? [] };
+}
+
+async function execGetCustomerBehavior(input: { view: string; days_back?: number; limit?: number }) {
+  const sb = supabaseService();
+  const days = Math.min(Math.max(Number(input.days_back) || 30, 1), 365);
+  const limit = Math.min(Math.max(Number(input.limit) || 25, 1), 60);
+  const sinceIso = new Date(Date.now() - days * 86_400_000).toISOString();
+
+  if (input.view === "subscribers") {
+    const [subsRes, cos] = await Promise.all([
+      sb.from("stripe_subscriptions")
+        .select("company_hubspot_id, customer_name, plan_name, status, billed_cents, amount_cents, current_period_end, cancel_at_period_end, is_internal")
+        .in("status", ["active", "trialing", "past_due"])
+        .order("current_period_end", { ascending: true }),
+      selectAll<CoRow>("companies", "hubspot_id, name, cases_lifetime, cases_30d, last_case_at, health_category", "hubspot_id"),
+    ]);
+    const coMap = new Map(cos.map((c) => [c.hubspot_id, c]));
+    const rows = ((subsRes.data ?? []) as { company_hubspot_id: string | null; customer_name: string | null; plan_name: string | null; status: string; billed_cents: number | null; amount_cents: number | null; current_period_end: string | null; cancel_at_period_end: boolean | null; is_internal: boolean | null }[])
+      .filter((s) => !s.is_internal)
+      .slice(0, limit)
+      .map((s) => {
+        const co = s.company_hubspot_id ? coMap.get(s.company_hubspot_id) : undefined;
+        return {
+          firm: co?.name ?? s.customer_name,
+          company_id: s.company_hubspot_id,
+          plan: s.plan_name,
+          status: s.status,
+          monthly_usd: Math.round(((s.billed_cents ?? s.amount_cents ?? 0) / 100)),
+          renews_at: s.current_period_end?.slice(0, 10) ?? null,
+          cancel_at_period_end: Boolean(s.cancel_at_period_end),
+          cases_30d: co?.cases_30d ?? 0,
+          cases_lifetime: co?.cases_lifetime ?? 0,
+          last_case_at: co?.last_case_at?.slice(0, 10) ?? null,
+          health: co?.health_category ?? null,
+        };
+      });
+    return { active_subscribers: rows };
+  }
+
+  if (input.view === "recent_cases") {
+    const [casesRes, cos] = await Promise.all([
+      sb.from("cases").select("case_id, case_name, company_hubspot_id, submitted_date, source, case_status").gte("submitted_date", sinceIso).order("submitted_date", { ascending: false }).limit(limit),
+      selectAll<CoRow>("companies", "hubspot_id, name", "hubspot_id"),
+    ]);
+    const coMap = new Map(cos.map((c) => [c.hubspot_id, c.name]));
+    return {
+      recent_cases: (casesRes.data ?? []).map((c: { case_id: string; case_name: string | null; company_hubspot_id: string | null; submitted_date: string | null; source: string | null; case_status: string | null }) => ({
+        date: c.submitted_date?.slice(0, 10) ?? null,
+        firm: c.company_hubspot_id ? coMap.get(c.company_hubspot_id) ?? c.company_hubspot_id : "(unmapped)",
+        case_name: c.case_name,
+        source: c.source,
+        status: c.case_status,
+      })),
+    };
+  }
+
+  if (input.view === "recent_signups") {
+    const { data } = await sb.from("companies")
+      .select("hubspot_id, name, domain, signed_up_at, subscribed_at, cases_lifetime, cases_30d")
+      .gte("signed_up_at", sinceIso)
+      .order("signed_up_at", { ascending: false })
+      .limit(limit);
+    return { recent_signups: data ?? [] };
+  }
+
+  if (input.view === "at_risk") {
+    const cos = await selectAll<CoRow>("companies", "hubspot_id, name, domain, firm_segment, signed_up_at, last_case_at, cases_lifetime, cases_30d, health_category, risk_flags", "hubspot_id");
+    const risky = cos
+      .filter((c) => (c.cases_lifetime ?? 0) > 0 || c.signed_up_at)
+      .filter((c) => c.health_category === "red" || c.health_category === "yellow" || (c.risk_flags ?? []).length > 0)
+      .sort((a, b) => (a.health_category === "red" ? 0 : 1) - (b.health_category === "red" ? 0 : 1))
+      .slice(0, limit)
+      .map((c) => ({
+        firm: c.name,
+        company_id: c.hubspot_id,
+        segment: c.firm_segment,
+        health: c.health_category,
+        risk_flags: c.risk_flags ?? [],
+        cases_30d: c.cases_30d ?? 0,
+        cases_lifetime: c.cases_lifetime ?? 0,
+        last_case_at: c.last_case_at?.slice(0, 10) ?? null,
+      }));
+    return { at_risk_firms: risky };
+  }
+
+  // ui_migration
+  const [uiRes, portRes] = await Promise.all([
+    sb.from("case_ui_usage").select("case_id, customer_last_ui, customer_last").order("customer_last", { ascending: false }).limit(limit),
+    sb.from("case_port_reviews").select("case_id, reviewed_at, reviewer_email, overall_before, overall_after, warnings").order("reviewed_at", { ascending: false }).limit(limit),
+  ]);
+  return { recent_ui_usage: uiRes.data ?? [], recent_port_reviews: portRes.data ?? [] };
+}
+
+async function execGetPipelineAndTasks(input: { view: string; owner_name_or_email?: string; stage?: string; limit?: number }) {
+  const sb = supabaseService();
+  const limit = Math.min(Math.max(Number(input.limit) || 25, 1), 50);
+  const ownerFilter = (input.owner_name_or_email ?? "").trim().toLowerCase();
+  const owners = await selectAll<OwnerRow>("crm_owners", "owner_id, email, first_name, last_name", "owner_id");
+  const ownerMap = new Map(owners.map((o) => [o.owner_id, ownerLabel(o)]));
+  const matchingOwnerIds = ownerFilter
+    ? new Set(owners.filter((o) => `${o.first_name ?? ""} ${o.last_name ?? ""} ${o.email ?? ""}`.toLowerCase().includes(ownerFilter)).map((o) => o.owner_id))
+    : null;
+
+  if (input.view === "open_tasks") {
+    const { data } = await sb.from("activities")
+      .select("hubspot_id, owner_id, subject, body, due_at, company_hubspot_id, deal_hubspot_id, contact_hubspot_id")
+      .eq("kind", "task")
+      .or("completed.is.null,completed.eq.false")
+      .order("due_at", { ascending: true })
+      .limit(200);
+    const nowMs = Date.now();
+    const tasks = ((data ?? []) as { owner_id: string | null; subject: string | null; body: string | null; due_at: string | null; company_hubspot_id: string | null; deal_hubspot_id: string | null }[])
+      .filter((t) => !matchingOwnerIds || (t.owner_id && matchingOwnerIds.has(t.owner_id)))
+      .slice(0, limit)
+      .map((t) => ({
+        due_at: t.due_at?.slice(0, 10) ?? null,
+        overdue: Boolean(t.due_at && Date.parse(t.due_at) < nowMs),
+        owner: t.owner_id ? ownerMap.get(t.owner_id) ?? t.owner_id : null,
+        subject: t.subject,
+        body: stripHtml(t.body).slice(0, 140) || null,
+        company_id: t.company_hubspot_id,
+        deal_id: t.deal_hubspot_id,
+      }));
+    return { open_tasks: tasks };
+  }
+
+  const deals = await selectAll<DealRow>("deals", "hubspot_id, name, stage, stage_label, owner_id, company_hubspot_id, hs_created_at, hs_updated_at, properties", "hubspot_id");
+  const filtered = deals.filter((d) => !matchingOwnerIds || (d.owner_id && matchingOwnerIds.has(d.owner_id)));
+  const todayIso = pacificDateParts(new Date()).day;
+
+  if (input.view === "upcoming_demos") {
+    const upcoming = filtered
+      .filter((d) => (d.properties?.sw_demo_date ?? "").slice(0, 10) >= todayIso)
+      .sort((a, b) => (a.properties?.sw_demo_date ?? "").localeCompare(b.properties?.sw_demo_date ?? ""))
+      .slice(0, limit)
+      .map((d) => ({
+        demo_date: d.properties?.sw_demo_date?.slice(0, 16) ?? null,
+        deal_id: d.hubspot_id,
+        name: d.name,
+        stage: d.stage_label,
+        owner: d.owner_id ? ownerMap.get(d.owner_id) ?? d.owner_id : null,
+        company_id: d.company_hubspot_id,
+      }));
+    return { upcoming_demos: upcoming };
+  }
+
+  if (input.view === "demo_noshows") {
+    const noshows = filtered
+      .filter((d) => (d.properties?.sw_demo_outcome ?? "").toLowerCase() === "no_show")
+      .sort((a, b) => (b.properties?.sw_demo_date ?? "").localeCompare(a.properties?.sw_demo_date ?? ""))
+      .slice(0, limit)
+      .map((d) => ({
+        demo_date: d.properties?.sw_demo_date?.slice(0, 10) ?? null,
+        deal_id: d.hubspot_id,
+        name: d.name,
+        owner: d.owner_id ? ownerMap.get(d.owner_id) ?? d.owner_id : null,
+        company_id: d.company_hubspot_id,
+      }));
+    return { demo_noshows: noshows };
+  }
+
+  const stageQ = (input.stage ?? "").trim().toLowerCase();
+  const byStage = filtered
+    .filter((d) => !stageQ || (d.stage_label ?? "").toLowerCase().includes(stageQ))
+    .sort((a, b) => (b.hs_updated_at ?? "").localeCompare(a.hs_updated_at ?? ""))
+    .slice(0, limit)
+    .map((d) => ({
+      deal_id: d.hubspot_id,
+      name: d.name,
+      stage: d.stage_label,
+      owner: d.owner_id ? ownerMap.get(d.owner_id) ?? d.owner_id : null,
+      company_id: d.company_hubspot_id,
+      updated_at: d.hs_updated_at?.slice(0, 10) ?? null,
+      demo_date: d.properties?.sw_demo_date?.slice(0, 10) ?? null,
+    }));
+  return { deals: byStage };
+}
+
+async function runTool(name: string, rawInput: Record<string, unknown>): Promise<unknown> {
+  try {
+    switch (name) {
+      case "search_crm":
+        return await execSearchCrm(rawInput as { query?: string; limit?: number });
+      case "get_firm_dossier":
+        return await execGetFirmDossier(rawInput as { company_id?: string; contact_id?: string; email?: string });
+      case "search_calls_and_questions":
+        return await execSearchCallsAndQuestions(rawInput as { query?: string; days_back?: number; limit?: number });
+      case "get_customer_behavior":
+        return await execGetCustomerBehavior(rawInput as { view: string; days_back?: number; limit?: number });
+      case "get_pipeline_and_tasks":
+        return await execGetPipelineAndTasks(rawInput as { view: string; owner_name_or_email?: string; stage?: string; limit?: number });
+      case "get_daily_call_prep": {
+        const res = await runCallPrep({
+          date: typeof rawInput.date === "string" && rawInput.date.trim() ? rawInput.date.trim() : undefined,
+          dryRun: true,
+          force: true,
+        });
+        return { day: res.day, scheduled: res.scheduled, calls: res.preview?.calls ?? [] };
+      }
+      default:
+        return { error: `Unknown tool: ${name}` };
+    }
+  } catch (e) {
+    return { error: e instanceof Error ? e.message : String(e) };
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Autonomous multi-step Claude agent loop
+// ---------------------------------------------------------------------------
+function assistantSystemPrompt(): string {
+  return `You are Silent Witness's internal AI GTM & Sales/CS Agent in Slack. You help reps (Chris, Alex, Nick, Saif, Rami) prepare for calls, research prospects, inspect HubSpot CRM data, review customer behavior/usage, surface objections & customer questions from Read.ai calls, and track follow-ups.
+
+Context on Silent Witness:
+- AI motor vehicle accident (MVA) case analysis & biomechanics/reconstruction for personal-injury law firms.
+- Plans: Solo ($300/mo, 2 cases), Boutique ($500–700/mo, 5 cases), Growth ($1,000/mo, 10 cases), Custom, plus $250/case transactional and $1,500 expert sign-off.
+- Today (America/Los_Angeles): ${pacificDateParts(new Date()).day}.
+
+How to operate:
+- ALWAYS use your tools to pull live facts before answering — never guess CRM data, deal stages, call history, case counts, or subscription plans.
+- When asked about a specific firm or person, call \`search_crm\` first, then \`get_firm_dossier\` to get the full 360-degree record (Read.ai calls, live emails, Quo calls/SMS, tasks, cases, Stripe plan).
+- When asked to research a firm/attorney or when CRM info is thin, proactively use \`web_search\` so you bring real outside context (firm size, practice focus, verdicts, key partners).
+- Format replies cleanly for Slack mrkdwn: use *bold* (single asterisks, NOT **double**), bullet lists (•), and clickable Slack links (<url|label>). Keep answers tight, high-signal, and directly actionable.
+- Never claim you modified HubSpot/Stripe/Slack records — you are read-only for CRM data. Never output API keys or secrets.`;
+}
+
+type ContentBlock =
+  | { type: "text"; text: string }
+  | { type: "tool_use"; id: string; name: string; input: Record<string, unknown> }
+  | { type: "tool_result"; tool_use_id: string; content: string }
+  | { type: string; [k: string]: unknown };
+
+export async function runSlackAssistant(input: AssistantInput): Promise<AssistantResult> {
+  const key = env.anthropicApiKey();
+  if (!key) {
+    return {
+      reply: "I can't answer right now because `ANTHROPIC_API_KEY` is not configured in Vercel.",
+      toolsUsed: [],
+      rounds: 0,
+    };
+  }
+
+  const askerLine = input.askerName || input.askerEmail
+    ? `[Rep asking: ${input.askerName ?? "Team member"}${input.askerEmail ? ` <${input.askerEmail}>` : ""}]\n`
+    : "";
+
+  const messages: { role: "user" | "assistant"; content: string | ContentBlock[] }[] = [
+    ...(input.history ?? []).slice(-10).map((m) => ({ role: m.role, content: m.content })),
+    { role: "user", content: `${askerLine}${input.question}` },
+  ];
+
+  const toolsUsed: string[] = [];
+
+  for (let round = 1; round <= MAX_TOOL_ROUNDS; round++) {
+    const res = await fetch("https://api.anthropic.com/v1/messages", {
+      method: "POST",
+      headers: {
+        "x-api-key": key,
+        "anthropic-version": "2023-06-01",
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({
+        model: env.anthropicModel(),
+        max_tokens: 10000,
+        output_config: { effort: "low" },
+        system: assistantSystemPrompt(),
+        tools: TOOLS,
+        messages,
+      }),
+      signal: AbortSignal.timeout(90_000),
+    });
+
+    if (!res.ok) {
+      const errText = (await res.text()).slice(0, 250);
+      throw new Error(`Anthropic API -> ${res.status}: ${errText}`);
+    }
+
+    const data = (await res.json()) as { content?: ContentBlock[]; stop_reason?: string };
+    const blocks = data.content ?? [];
+
+    // Track built-in server web_search invocations too for visibility.
+    for (const b of blocks) {
+      if (b.type === "server_tool_use" && typeof b.name === "string") toolsUsed.push(b.name);
+    }
+
+    const clientToolUses = blocks.filter(
+      (b): b is { type: "tool_use"; id: string; name: string; input: Record<string, unknown> } =>
+        b.type === "tool_use",
+    );
+
+    if (!clientToolUses.length || data.stop_reason !== "tool_use") {
+      const text = blocks
+        .filter((b): b is { type: "text"; text: string } => b.type === "text")
+        .map((b) => b.text)
+        .join("\n")
+        .trim();
+      return {
+        reply: text || "I checked the data but didn't get a response back — try rephrasing your question.",
+        toolsUsed: [...new Set(toolsUsed)],
+        rounds: round,
+      };
+    }
+
+    // Execute all requested custom tools in parallel and continue the agent loop.
+    messages.push({ role: "assistant", content: blocks });
+    const toolResults = await Promise.all(
+      clientToolUses.map(async (tu) => {
+        toolsUsed.push(tu.name);
+        const result = await runTool(tu.name, tu.input ?? {});
+        // Keep tool payload bounded so large dossiers never blow context.
+        const serialized = JSON.stringify(result).slice(0, 28_000);
+        return {
+          type: "tool_result" as const,
+          tool_use_id: tu.id,
+          content: serialized,
+        };
+      }),
+    );
+    messages.push({ role: "user", content: toolResults });
+  }
+
+  return {
+    reply: "I hit my research step limit on that question — try asking about one firm or topic at a time.",
+    toolsUsed: [...new Set(toolsUsed)],
+    rounds: MAX_TOOL_ROUNDS,
+  };
+}

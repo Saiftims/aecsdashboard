@@ -387,13 +387,17 @@ async function fetchLiveHubSpotEmails(
 }
 
 // ---------------------------------------------------------------------------
-// Claude synthesizer
+// Claude synthesizer (with autonomous web search for firm research!)
 // ---------------------------------------------------------------------------
 async function synthesizeWithClaude(dossier: CallDossier): Promise<{ briefing: CallBriefing; usedFallback: boolean }> {
   const key = env.anthropicApiKey();
   if (!key) return { briefing: fallbackBriefing(dossier), usedFallback: true };
 
-  const userMsg = buildPrepPrompt(dossier);
+  // Enable live web search so the prep agent actively researches firms/people
+  // we have sparse CRM info on (practice areas, firm size, verdicts, whether
+  // they are actually a PI law firm) before writing the talking points.
+  const userMsg = `${buildPrepPrompt(dossier)}\n\nIf firm details (headcount, practice areas, location, whether they actually handle personal injury / MVA cases, or key attorneys) are missing or unclear from the CRM dossier, run 1-2 quick web searches before returning the final JSON so your headline and talking points reflect real research on who we're calling.`;
+
   for (let attempt = 0; attempt < 2; attempt++) {
     try {
       const res = await fetch("https://api.anthropic.com/v1/messages", {
@@ -401,12 +405,13 @@ async function synthesizeWithClaude(dossier: CallDossier): Promise<{ briefing: C
         headers: { "x-api-key": key, "anthropic-version": "2023-06-01", "content-type": "application/json" },
         body: JSON.stringify({
           model: env.anthropicModel(),
-          max_tokens: 8000,
+          max_tokens: 10000,
           output_config: { effort: "low" },
+          tools: [{ type: "web_search_20250305", name: "web_search", max_uses: 3 }],
           system: PREP_SYSTEM_PROMPT,
           messages: [{ role: "user", content: userMsg }],
         }),
-        signal: AbortSignal.timeout(60_000),
+        signal: AbortSignal.timeout(90_000),
       });
       if ((res.status === 429 || res.status === 529) && attempt === 0) {
         await new Promise((r) => setTimeout(r, 4000));
