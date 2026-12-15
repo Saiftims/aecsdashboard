@@ -125,7 +125,7 @@ export async function collectMissedOpportunities(
   type OwnerDb = { owner_id: string; email: string | null; first_name: string | null; last_name: string | null };
   type CoDb = { hubspot_id: string; name: string | null; domain: string | null };
   type CtDb = { hubspot_id: string; email: string | null; first_name: string | null; last_name: string | null; company_hubspot_id: string | null; owner_id: string | null; properties: Record<string, string | null> | null };
-  type DealDb = { hubspot_id: string; name: string | null; stage: string | null; stage_label: string | null; owner_id: string | null; company_hubspot_id: string | null; primary_contact_id: string | null; created_at: string | null; hs_updated_at: string | null; properties: Record<string, string | null> | null };
+  type DealDb = { hubspot_id: string; name: string | null; stage: string | null; stage_label: string | null; owner_id: string | null; company_hubspot_id: string | null; primary_contact_id: string | null; hs_created_at: string | null; hs_updated_at: string | null; properties: Record<string, string | null> | null };
   type ActDb = { hubspot_id: string; kind: string; owner_id: string | null; subject: string | null; outcome: string | null; activity_type: string | null; contact_hubspot_id: string | null; deal_hubspot_id: string | null; company_hubspot_id: string | null; occurred_at: string | null; due_at: string | null; completed: boolean | null };
   type QuoCallDb = { direction: string | null; participant: string | null; created_at: string | null };
   type QuoMsgDb = { message_id: string; direction: string | null; body: string | null; participant: string | null; created_at: string | null };
@@ -146,7 +146,7 @@ export async function collectMissedOpportunities(
     sb.from("crm_owners").select("owner_id, email, first_name, last_name"),
     selectAll<CoDb>("companies", "hubspot_id, name, domain", "hubspot_id"),
     selectAll<CtDb>("contacts", "hubspot_id, email, first_name, last_name, company_hubspot_id, owner_id, properties", "hubspot_id"),
-    selectAll<DealDb>("deals", "hubspot_id, name, stage, stage_label, owner_id, company_hubspot_id, primary_contact_id, created_at, hs_updated_at, properties", "hubspot_id"),
+    selectAll<DealDb>("deals", "hubspot_id, name, stage, stage_label, owner_id, company_hubspot_id, primary_contact_id, hs_created_at, hs_updated_at, properties", "hubspot_id"),
     sb.from("activities")
       .select("hubspot_id, kind, owner_id, subject, outcome, activity_type, contact_hubspot_id, deal_hubspot_id, company_hubspot_id, occurred_at, due_at, completed")
       .neq("kind", "task")
@@ -222,7 +222,7 @@ export async function collectMissedOpportunities(
       ownerId: d.owner_id,
       companyId: d.company_hubspot_id,
       primaryContactId: d.primary_contact_id,
-      createdAtMs: parseMs(p.createdate) ?? parseMs(d.created_at),
+      createdAtMs: parseMs(p.createdate) ?? parseMs(d.hs_created_at),
       updatedAtMs: parseMs(d.hs_updated_at),
       demoDateMs: parseMs(p.sw_demo_date),
       demoOutcome: (p.sw_demo_outcome ?? "").trim().toLowerCase() || null,
