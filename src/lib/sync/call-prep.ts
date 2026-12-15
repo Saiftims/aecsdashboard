@@ -15,6 +15,8 @@ import {
   buildPrepPrompt,
   dedupeScheduledCalls,
   fallbackBriefing,
+  filterCallsDueForReminder,
+  formatOneHourReminderMessages,
   formatRepPrepMessages,
   formatTeamDigestMessages,
   groupCallsByRep,
@@ -22,6 +24,10 @@ import {
   pacificDayBounds,
   parseBriefingJson,
   PREP_SYSTEM_PROMPT,
+  pruneRemindedMap,
+  REMINDER_MAX_MINUTES,
+  REMINDER_MIN_MINUTES,
+  repReminderKey,
   shouldRunScheduledPrep,
   type CallBriefing,
   type CallDossier,
@@ -44,6 +50,7 @@ import { INTERVIEW_HOSTS, isInterviewEvent } from "@/lib/sync/calendly";
 const CALENDLY_BASE = "https://api.calendly.com";
 const DASHBOARD_BASE = "https://gtm-dashboard-fawn.vercel.app";
 const SETTING_KEY = "call_prep_last_sent_day";
+const REMINDED_SETTING_KEY = "call_prep_reminded_calls";
 
 export interface CallPrepOptions {
   /** Target Pacific date `YYYY-MM-DD`; defaults to today in `America/Los_Angeles`. */
@@ -510,47 +517,24 @@ interface ReadAiRow {
   hubspot_deal_id: string | null;
 }
 
-export async function runCallPrep(opts: CallPrepOptions = {}): Promise<CallPrepResult> {
-  const sb = supabaseService();
-  const now = new Date();
-  const dryRun = Boolean(opts.dryRun);
-  const force = Boolean(opts.force);
+interface CrmLookup {
+  ownersById: Map<string, OwnerRow>;
+  contactById: Map<string, ContactRow>;
+  contactByEmail: Map<string, ContactRow>;
+  companyById: Map<string, CompanyRow>;
+  companyByDomain: Map<string, CompanyRow>;
+  dealById: Map<string, DealRow>;
+  dealsByContact: Map<string, DealRow[]>;
+  dealsByCompany: Map<string, DealRow[]>;
+}
 
-  // Schedule & idempotency guard (skipped on dryRun, force, or explicit ?date=).
-  const { data: settingRow } = await sb.from("settings").select("value").eq("key", SETTING_KEY).maybeSingle();
-  const lastSentDay = typeof settingRow?.value === "string" ? settingRow.value : null;
+const FREE_DOMAINS = new Set([
+  "gmail.com", "yahoo.com", "hotmail.com", "outlook.com", "aol.com", "icloud.com",
+  "me.com", "live.com", "msn.com", "comcast.net", "att.net", "proton.me", "protonmail.com",
+]);
 
-  let day = opts.date?.trim() || pacificDateParts(now).day;
-  if (!dryRun && !force && !opts.date) {
-    const decision = shouldRunScheduledPrep(now, lastSentDay);
-    day = decision.day;
-    if (!decision.run) {
-      return {
-        skipped: decision.reason,
-        day,
-        dryRun,
-        scheduled: { calendly: 0, hubspot: 0, unique: 0 },
-        briefed: 0,
-        fallbacks: 0,
-        delivery: {
-          botConfigured: Boolean(env.slackBotToken()),
-          dms: [],
-          channel: { sent: false, target: null, messages: 0 },
-        },
-      };
-    }
-  }
-
-  const { startIso, endIso, startMs, endMs } = pacificDayBounds(day);
-
-  // Load owner roster + CRM caches in parallel with live Calendly & HubSpot meetings.
-  const ownersPromise = selectAll<OwnerRow>("crm_owners", "owner_id, email, first_name, last_name", "owner_id");
-  const owners = await ownersPromise;
-  const ownersById = new Map(owners.map((o) => [o.owner_id, o]));
-
-  const [calCalls, hsCalls, contacts, companies, deals] = await Promise.all([
-    fetchCalendlyCallsForDay(startIso, endIso),
-    fetchHubSpotMeetingsForDay(startMs, endMs, ownersById),
+async function loadCrmLookup(ownersById: Map<string, OwnerRow>): Promise<CrmLookup> {
+  const [contacts, companies, deals] = await Promise.all([
     selectAll<ContactRow>("contacts", "hubspot_id, email, first_name, last_name, company_hubspot_id, owner_id, properties", "hubspot_id"),
     selectAll<CompanyRow>("companies", "hubspot_id, name, domain, firm_segment, signed_up_at, cases_lifetime, cases_30d, properties", "hubspot_id"),
     selectAll<DealRow>("deals", "hubspot_id, name, stage, stage_label, owner_id, company_hubspot_id, primary_contact_id, hs_updated_at, properties", "hubspot_id"),
@@ -573,64 +557,6 @@ export async function runCallPrep(opts: CallPrepOptions = {}): Promise<CallPrepR
     if (d) companyByDomain.set(d, co);
   }
   const dealById = new Map(deals.map((d) => [d.hubspot_id, d]));
-
-  // Hydrate HubSpot meeting invitees from associated contacts before dedupe so
-  // email-based deduplication with Calendly works seamlessly.
-  for (const hc of hsCalls) {
-    for (const cid of hc.contactIds) {
-      const ct = contactById.get(cid);
-      if (!ct) continue;
-      const name = [ct.first_name, ct.last_name].filter(Boolean).join(" ").trim() || null;
-      const email = normEmail(ct.email) || null;
-      const phone = (ct.properties?.phone ?? ct.properties?.mobilephone ?? "").trim() || null;
-      if (email || name) hc.invitees.push({ name, email, phone });
-    }
-  }
-
-  // Resolve CRM IDs onto Calendly calls before dedupe as well.
-  const FREE_DOMAINS = new Set(["gmail.com", "yahoo.com", "hotmail.com", "outlook.com", "aol.com", "icloud.com", "me.com", "live.com", "msn.com", "comcast.net", "att.net", "proton.me", "protonmail.com"]);
-  for (const cc of calCalls) {
-    for (const inv of cc.invitees) {
-      const ct = inv.email ? contactByEmail.get(inv.email) : undefined;
-      if (ct) {
-        if (!cc.contactIds.includes(ct.hubspot_id)) cc.contactIds.push(ct.hubspot_id);
-        if (!cc.companyId && ct.company_hubspot_id) cc.companyId = ct.company_hubspot_id;
-      }
-      if (!cc.companyId && inv.email) {
-        const dom = inv.email.split("@")[1];
-        if (dom && !FREE_DOMAINS.has(dom)) {
-          const co = companyByDomain.get(dom);
-          if (co) cc.companyId = co.hubspot_id;
-        }
-      }
-    }
-  }
-
-  const uniqueCalls = dedupeScheduledCalls([...calCalls, ...hsCalls]);
-
-  if (!uniqueCalls.length) {
-    if (!dryRun) {
-      await must("settings call_prep_last_sent_day", sb.from("settings").upsert(
-        { key: SETTING_KEY, value: day, updated_at: now.toISOString() },
-        { onConflict: "key" },
-      ));
-    }
-    return {
-      day,
-      dryRun,
-      scheduled: { calendly: calCalls.length, hubspot: hsCalls.length, unique: 0 },
-      briefed: 0,
-      fallbacks: 0,
-      delivery: {
-        botConfigured: Boolean(env.slackBotToken()),
-        dms: [],
-        channel: { sent: false, target: null, messages: 0, note: "No scheduled calls today" },
-      },
-      ...(dryRun ? { preview: { calls: [], teamDigest: [], repDms: [] } } : {}),
-    };
-  }
-
-  // Attach best matching sales deal per call (if not already linked by meeting).
   const dealsByContact = new Map<string, DealRow[]>();
   const dealsByCompany = new Map<string, DealRow[]>();
   for (const d of deals) {
@@ -645,14 +571,54 @@ export async function runCallPrep(opts: CallPrepOptions = {}): Promise<CallPrepR
       dealsByCompany.set(d.company_hubspot_id, arr);
     }
   }
+  return {
+    ownersById, contactById, contactByEmail, companyById, companyByDomain,
+    dealById, dealsByContact, dealsByCompany,
+  };
+}
+
+function enrichAndDedupeCalls(
+  calCalls: ScheduledCall[],
+  hsCalls: ScheduledCall[],
+  crm: CrmLookup,
+): ScheduledCall[] {
+  for (const hc of hsCalls) {
+    for (const cid of hc.contactIds) {
+      const ct = crm.contactById.get(cid);
+      if (!ct) continue;
+      const name = [ct.first_name, ct.last_name].filter(Boolean).join(" ").trim() || null;
+      const email = normEmail(ct.email) || null;
+      const phone = (ct.properties?.phone ?? ct.properties?.mobilephone ?? "").trim() || null;
+      if (email || name) hc.invitees.push({ name, email, phone });
+    }
+  }
+
+  for (const cc of calCalls) {
+    for (const inv of cc.invitees) {
+      const ct = inv.email ? crm.contactByEmail.get(inv.email) : undefined;
+      if (ct) {
+        if (!cc.contactIds.includes(ct.hubspot_id)) cc.contactIds.push(ct.hubspot_id);
+        if (!cc.companyId && ct.company_hubspot_id) cc.companyId = ct.company_hubspot_id;
+      }
+      if (!cc.companyId && inv.email) {
+        const dom = inv.email.split("@")[1];
+        if (dom && !FREE_DOMAINS.has(dom)) {
+          const co = crm.companyByDomain.get(dom);
+          if (co) cc.companyId = co.hubspot_id;
+        }
+      }
+    }
+  }
+
+  const uniqueCalls = dedupeScheduledCalls([...calCalls, ...hsCalls]);
   const pickBestDeal = (list: DealRow[]) =>
     [...list].sort((a, b) => (b.hs_updated_at ?? "").localeCompare(a.hs_updated_at ?? ""))[0] ?? null;
 
   for (const call of uniqueCalls) {
     if (!call.dealId) {
       const cands = [
-        ...call.contactIds.flatMap((cid) => dealsByContact.get(cid) ?? []),
-        ...(call.companyId ? (dealsByCompany.get(call.companyId) ?? []) : []),
+        ...call.contactIds.flatMap((cid) => crm.dealsByContact.get(cid) ?? []),
+        ...(call.companyId ? (crm.dealsByCompany.get(call.companyId) ?? []) : []),
       ];
       const best = pickBestDeal(cands);
       if (best) {
@@ -661,8 +627,18 @@ export async function runCallPrep(opts: CallPrepOptions = {}): Promise<CallPrepR
       }
     }
   }
+  return uniqueCalls;
+}
 
-  // Collect all entity IDs, emails, and phones needed to hydrate history in bulk.
+async function hydrateAndSynthesizeCalls(
+  uniqueCalls: ScheduledCall[],
+  now: Date,
+  ignoreMeetingAfterMs: number,
+  crm: CrmLookup,
+): Promise<PreparedCall[]> {
+  const sb = supabaseService();
+  const { contactById, companyById, dealById, ownersById } = crm;
+
   const allContactIds = [...new Set(uniqueCalls.flatMap((c) => c.contactIds))];
   const allDealIds = [...new Set(uniqueCalls.map((c) => c.dealId).filter(Boolean) as string[])];
   const allCompanyIds = [...new Set(uniqueCalls.map((c) => c.companyId).filter(Boolean) as string[])];
@@ -684,8 +660,6 @@ export async function runCallPrep(opts: CallPrepOptions = {}): Promise<CallPrepR
   const phoneList = [...allPhones];
   const e164Phones = phoneList.map((p) => (p.startsWith("+") ? p : `+${p}`));
 
-  // Parallel history fetch: Read.ai, HubSpot activities, live HubSpot emails,
-  // Quo calls & messages, Meta leads, Stripe subs, and Cases.
   const orFilters = [
     allContactIds.length ? `contact_hubspot_id.in.(${allContactIds.join(",")})` : null,
     allDealIds.length ? `deal_hubspot_id.in.(${allDealIds.join(",")})` : null,
@@ -758,7 +732,6 @@ export async function runCallPrep(opts: CallPrepOptions = {}): Promise<CallPrepR
 
   const portalId = env.hubspotPortalId();
 
-  // Build one rich CallDossier per scheduled call.
   const dossiers: CallDossier[] = uniqueCalls.map((call) => {
     const company = call.companyId ? companyById.get(call.companyId) : undefined;
     const deal = call.dealId ? dealById.get(call.dealId) : undefined;
@@ -778,7 +751,6 @@ export async function runCallPrep(opts: CallPrepOptions = {}): Promise<CallPrepR
       }
     }
 
-    // Matching Read.ai calls (newest first, synced or real sales/CS calls only)
     const matchedReadAi = readaiRows
       .filter((r) => {
         if (r.status === "skipped") return false;
@@ -803,7 +775,6 @@ export async function runCallPrep(opts: CallPrepOptions = {}): Promise<CallPrepR
         };
       });
 
-    // Matching live HubSpot emails (deduped by email ID)
     const emailMap = new Map<string, HsEmailRecord>();
     for (const cid of call.contactIds) {
       for (const e of liveEmails.byContact.get(cid) ?? []) emailMap.set(e.id, e);
@@ -819,7 +790,6 @@ export async function runCallPrep(opts: CallPrepOptions = {}): Promise<CallPrepR
       .slice(0, 8)
       .map((e) => ({ date: e.date, direction: e.direction, subject: e.subject, snippet: e.snippet }));
 
-    // Matching HubSpot activities (notes, calls, meetings, tasks)
     const myActs = activities.filter((a) =>
       (a.contact_hubspot_id && callContactSet.has(a.contact_hubspot_id)) ||
       (call.dealId && a.deal_hubspot_id === call.dealId) ||
@@ -842,8 +812,7 @@ export async function runCallPrep(opts: CallPrepOptions = {}): Promise<CallPrepR
     const otherTouches: CallDossier["otherTouches"] = [];
     for (const a of myActs) {
       if (a.kind === "task") continue;
-      // Skip the upcoming meeting itself.
-      if (a.kind === "meeting" && a.occurred_at && Date.parse(a.occurred_at) >= startMs) continue;
+      if (a.kind === "meeting" && a.occurred_at && Date.parse(a.occurred_at) >= ignoreMeetingAfterMs) continue;
       const body = stripHtml(a.body);
       const label = [a.subject, body].filter(Boolean).join(" — ").slice(0, 220);
       if (!label) continue;
@@ -874,7 +843,6 @@ export async function runCallPrep(opts: CallPrepOptions = {}): Promise<CallPrepR
     }
     otherTouches.sort((a, b) => b.date.localeCompare(a.date));
 
-    // Meta lead source & answers
     const ml = metaLeads.find((m) => m.email && callEmailSet.has(normEmail(m.email)));
     const cp = company?.properties ?? {};
     const dp = deal?.properties ?? {};
@@ -927,11 +895,79 @@ export async function runCallPrep(opts: CallPrepOptions = {}): Promise<CallPrepR
     };
   });
 
-  // Synthesize all calls in parallel (concurrency 4).
-  const prepared: PreparedCall[] = await mapWithConcurrency(dossiers, 4, async (dossier) => {
+  return mapWithConcurrency(dossiers, 4, async (dossier) => {
     const { briefing, usedFallback } = await synthesizeWithClaude(dossier);
     return { dossier, briefing, usedFallback };
   });
+}
+
+export async function runCallPrep(opts: CallPrepOptions = {}): Promise<CallPrepResult> {
+  const sb = supabaseService();
+  const now = new Date();
+  const dryRun = Boolean(opts.dryRun);
+  const force = Boolean(opts.force);
+
+  // Schedule & idempotency guard (skipped on dryRun, force, or explicit ?date=).
+  const { data: settingRow } = await sb.from("settings").select("value").eq("key", SETTING_KEY).maybeSingle();
+  const lastSentDay = typeof settingRow?.value === "string" ? settingRow.value : null;
+
+  let day = opts.date?.trim() || pacificDateParts(now).day;
+  if (!dryRun && !force && !opts.date) {
+    const decision = shouldRunScheduledPrep(now, lastSentDay);
+    day = decision.day;
+    if (!decision.run) {
+      return {
+        skipped: decision.reason,
+        day,
+        dryRun,
+        scheduled: { calendly: 0, hubspot: 0, unique: 0 },
+        briefed: 0,
+        fallbacks: 0,
+        delivery: {
+          botConfigured: Boolean(env.slackBotToken()),
+          dms: [],
+          channel: { sent: false, target: null, messages: 0 },
+        },
+      };
+    }
+  }
+
+  const { startIso, endIso, startMs, endMs } = pacificDayBounds(day);
+
+  const owners = await selectAll<OwnerRow>("crm_owners", "owner_id, email, first_name, last_name", "owner_id");
+  const ownersById = new Map(owners.map((o) => [o.owner_id, o]));
+
+  const [calCalls, hsCalls, crm] = await Promise.all([
+    fetchCalendlyCallsForDay(startIso, endIso),
+    fetchHubSpotMeetingsForDay(startMs, endMs, ownersById),
+    loadCrmLookup(ownersById),
+  ]);
+
+  const uniqueCalls = enrichAndDedupeCalls(calCalls, hsCalls, crm);
+
+  if (!uniqueCalls.length) {
+    if (!dryRun) {
+      await must("settings call_prep_last_sent_day", sb.from("settings").upsert(
+        { key: SETTING_KEY, value: day, updated_at: now.toISOString() },
+        { onConflict: "key" },
+      ));
+    }
+    return {
+      day,
+      dryRun,
+      scheduled: { calendly: calCalls.length, hubspot: hsCalls.length, unique: 0 },
+      briefed: 0,
+      fallbacks: 0,
+      delivery: {
+        botConfigured: Boolean(env.slackBotToken()),
+        dms: [],
+        channel: { sent: false, target: null, messages: 0, note: "No scheduled calls today" },
+      },
+      ...(dryRun ? { preview: { calls: [], teamDigest: [], repDms: [] } } : {}),
+    };
+  }
+
+  const prepared = await hydrateAndSynthesizeCalls(uniqueCalls, now, startMs, crm);
 
   const repGroups = groupCallsByRep(prepared);
   const teamDigest = formatTeamDigestMessages(day, prepared);
@@ -1035,5 +1071,250 @@ export async function runCallPrep(opts: CallPrepOptions = {}): Promise<CallPrepR
         },
       }
       : {}),
+  };
+}
+
+// ---------------------------------------------------------------------------
+// 1-hour-before-call per-rep Slack DM reminders
+// ---------------------------------------------------------------------------
+export interface OneHourReminderOptions {
+  dryRun?: boolean;
+  force?: boolean;
+  windowMin?: number;
+  windowMax?: number;
+  now?: Date;
+}
+
+export interface OneHourReminderResult {
+  checkedAt: string;
+  dryRun: boolean;
+  windowMinutes: { min: number; max: number };
+  checkedCalls: number;
+  dueCalls: number;
+  briefed: number;
+  fallbacks: number;
+  sent: number;
+  dms: {
+    callTitle: string;
+    startTime: string;
+    firm: string | null;
+    rep: string;
+    email: string;
+    minutesUntil: number;
+    sent: boolean;
+    note?: string;
+  }[];
+}
+
+/** Runs every 5 minutes via `/api/cron/call-prep-reminders`.
+ *
+ * Checks Calendly active bookings + HubSpot scheduled meetings starting in
+ * `[windowMin, windowMax]` minutes (default 15..70 min -> fires right around
+ * 1 hour before each call, and still catches late same-day bookings). Fast-exits
+ * in <300ms when no un-reminded calls are in the window. Idempotent per
+ * `(callSlot, repEmail)` in `settings.call_prep_reminded_calls`. */
+export async function runOneHourCallReminders(
+  opts: OneHourReminderOptions = {},
+): Promise<OneHourReminderResult> {
+  const sb = supabaseService();
+  const now = opts.now ?? new Date();
+  const nowMs = now.getTime();
+  const dryRun = Boolean(opts.dryRun);
+  const force = Boolean(opts.force);
+  const windowMin = opts.windowMin ?? REMINDER_MIN_MINUTES;
+  const windowMax = opts.windowMax ?? REMINDER_MAX_MINUTES;
+
+  const startMs = nowMs + windowMin * 60_000;
+  const endMs = nowMs + windowMax * 60_000;
+  const startIso = new Date(startMs).toISOString();
+  const endIso = new Date(endMs).toISOString();
+
+  // Fast pre-check: read owners + upcoming events in this narrow window only.
+  const owners = await selectAll<OwnerRow>("crm_owners", "owner_id, email, first_name, last_name", "owner_id");
+  const ownersById = new Map(owners.map((o) => [o.owner_id, o]));
+
+  const [calCalls, hsCalls] = await Promise.all([
+    fetchCalendlyCallsForDay(startIso, endIso),
+    fetchHubSpotMeetingsForDay(startMs, endMs, ownersById),
+  ]);
+
+  if (!calCalls.length && !hsCalls.length) {
+    return {
+      checkedAt: now.toISOString(),
+      dryRun,
+      windowMinutes: { min: windowMin, max: windowMax },
+      checkedCalls: 0,
+      dueCalls: 0,
+      briefed: 0,
+      fallbacks: 0,
+      sent: 0,
+      dms: [],
+    };
+  }
+
+  // Load CRM lookup + previously sent reminder keys.
+  const [crm, settingRes] = await Promise.all([
+    loadCrmLookup(ownersById),
+    sb.from("settings").select("value").eq("key", REMINDED_SETTING_KEY).maybeSingle(),
+  ]);
+
+  const rawReminded = (settingRes.data?.value && typeof settingRes.data.value === "object")
+    ? (settingRes.data.value as Record<string, string>)
+    : {};
+  const reminded = pruneRemindedMap(rawReminded, nowMs, 7);
+
+  const uniqueCalls = filterCallsDueForReminder(
+    enrichAndDedupeCalls(calCalls, hsCalls, crm),
+    nowMs,
+    windowMin,
+    windowMax,
+  );
+
+  // Determine which reps belong to each call BEFORE spending Claude tokens,
+  // so already-reminded calls are skipped cleanly.
+  const targetRepsForCall = (call: ScheduledCall): { email: string; name: string }[] => {
+    const out: { email: string; name: string }[] = [];
+    const seen = new Set<string>();
+    const add = (email: string | null | undefined, name: string | null | undefined) => {
+      const em = (email ?? "").trim().toLowerCase();
+      if (!em || seen.has(em)) return;
+      seen.add(em);
+      const fallback = em.split("@")[0].replace(/[._-]+/g, " ");
+      const nice = (name ?? "").trim() || fallback.charAt(0).toUpperCase() + fallback.slice(1);
+      out.push({ email: em, name: nice });
+    };
+    call.hostEmails.forEach((em, idx) => add(em, call.hostNames[idx]));
+    if (!out.length && call.dealId) {
+      const deal = crm.dealById.get(call.dealId);
+      const owner = deal?.owner_id ? crm.ownersById.get(deal.owner_id) : undefined;
+      if (owner?.email) add(owner.email, ownerDisplayName(owner));
+    }
+    return out;
+  };
+
+  const dueCalls = uniqueCalls.filter((call) => {
+    const reps = targetRepsForCall(call);
+    if (!reps.length) return false;
+    if (force) return true;
+    return reps.some((r) => !reminded[repReminderKey(call, r.email)]);
+  });
+
+  if (!dueCalls.length) {
+    return {
+      checkedAt: now.toISOString(),
+      dryRun,
+      windowMinutes: { min: windowMin, max: windowMax },
+      checkedCalls: uniqueCalls.length,
+      dueCalls: 0,
+      briefed: 0,
+      fallbacks: 0,
+      sent: 0,
+      dms: [],
+    };
+  }
+
+  const prepared = await hydrateAndSynthesizeCalls(dueCalls, now, nowMs, crm);
+  const botConfigured = Boolean(env.slackBotToken());
+  const dms: OneHourReminderResult["dms"] = [];
+  let updatedReminded = false;
+
+  for (const pc of prepared) {
+    const call = pc.dossier.call;
+    const minutesUntil = Math.max(1, Math.round((Date.parse(call.startTime) - nowMs) / 60_000));
+    const reps = targetRepsForCall(call);
+
+    for (const rep of reps) {
+      const key = repReminderKey(call, rep.email);
+      if (!force && reminded[key]) continue;
+
+      if (dryRun) {
+        dms.push({
+          callTitle: call.title,
+          startTime: call.startTime,
+          firm: pc.dossier.firmName,
+          rep: rep.name,
+          email: rep.email,
+          minutesUntil,
+          sent: false,
+          note: "dryRun",
+        });
+        continue;
+      }
+
+      if (!botConfigured) {
+        dms.push({
+          callTitle: call.title,
+          startTime: call.startTime,
+          firm: pc.dossier.firmName,
+          rep: rep.name,
+          email: rep.email,
+          minutesUntil,
+          sent: false,
+          note: "SLACK_BOT_TOKEN not set",
+        });
+        continue;
+      }
+
+      try {
+        const slackUser = await lookupSlackUserByEmail(rep.email);
+        if (!slackUser) {
+          dms.push({
+            callTitle: call.title,
+            startTime: call.startTime,
+            firm: pc.dossier.firmName,
+            rep: rep.name,
+            email: rep.email,
+            minutesUntil,
+            sent: false,
+            note: "Slack user not found for email",
+          });
+          continue;
+        }
+        const dmChannel = await openDmChannel(slackUser.id);
+        const payloads = formatOneHourReminderMessages(pc, rep.name, minutesUntil);
+        await postBotMessages(dmChannel, payloads);
+        reminded[key] = now.toISOString();
+        updatedReminded = true;
+        dms.push({
+          callTitle: call.title,
+          startTime: call.startTime,
+          firm: pc.dossier.firmName,
+          rep: rep.name,
+          email: rep.email,
+          minutesUntil,
+          sent: true,
+        });
+      } catch (e) {
+        dms.push({
+          callTitle: call.title,
+          startTime: call.startTime,
+          firm: pc.dossier.firmName,
+          rep: rep.name,
+          email: rep.email,
+          minutesUntil,
+          sent: false,
+          note: e instanceof Error ? e.message : String(e),
+        });
+      }
+    }
+  }
+
+  if (!dryRun && updatedReminded) {
+    await must("settings call_prep_reminded_calls", sb.from("settings").upsert(
+      { key: REMINDED_SETTING_KEY, value: reminded, updated_at: now.toISOString() },
+      { onConflict: "key" },
+    ));
+  }
+
+  return {
+    checkedAt: now.toISOString(),
+    dryRun,
+    windowMinutes: { min: windowMin, max: windowMax },
+    checkedCalls: uniqueCalls.length,
+    dueCalls: dueCalls.length,
+    briefed: prepared.length,
+    fallbacks: prepared.filter((p) => p.usedFallback).length,
+    sent: dms.filter((d) => d.sent).length,
+    dms,
   };
 }

@@ -12,6 +12,7 @@
     { "path": "/api/cron/readai", "schedule": "*/10 * * * *" },
     { "path": "/api/cron/reconcile-contacts", "schedule": "35 * * * *" },
     { "path": "/api/cron/call-prep", "schedule": "30 14,15 * * 1-5" },
+    { "path": "/api/cron/call-prep-reminders", "schedule": "*/5 * * * *" },
     { "path": "/api/cron/health", "schedule": "*/30 * * * *" }
   ]
 }

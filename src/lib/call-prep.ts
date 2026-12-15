@@ -9,6 +9,8 @@ import type { SlackBlock, SlackMessagePayload } from "@/lib/slack/client";
 
 export const PREP_TIMEZONE = "America/Los_Angeles";
 export const PREP_TARGET_HOUR_PT = 7;
+export const REMINDER_MIN_MINUTES = 15;
+export const REMINDER_MAX_MINUTES = 70;
 
 // ---------------------------------------------------------------------------
 // Timezone & DST helpers (America/Los_Angeles)
@@ -573,6 +575,100 @@ export function formatTeamDigestMessages(day: string, prepared: PreparedCall[]):
   for (const pc of prepared) blocks.push(...callBlocks(pc, true));
   return [{
     text: `Daily Call Prep (${dayLabel}): ${count} scheduled ${count === 1 ? "call" : "calls"}`,
+    blocks,
+  }];
+}
+
+// ---------------------------------------------------------------------------
+// 1-hour-before-call DM reminder helpers
+// ---------------------------------------------------------------------------
+
+/** Stable idempotency key for a scheduled call slot. Uses the 15-minute UTC
+ * start bucket + sorted invitee emails (or title/host fallback) so Calendly and
+ * HubSpot representations of the same call produce the exact same key, while a
+ * rescheduled slot produces a new key and triggers a fresh reminder. */
+export function callReminderBaseKey(call: ScheduledCall): string {
+  const ms = Date.parse(call.startTime);
+  const bucket = Number.isFinite(ms)
+    ? new Date(Math.round(ms / (15 * 60_000)) * 15 * 60_000).toISOString().slice(0, 16)
+    : call.startTime;
+  const inviteeKey = call.invitees
+    .map((i) => (i.email ?? "").trim().toLowerCase())
+    .filter(Boolean)
+    .sort()
+    .join(",");
+  if (inviteeKey) return `${bucket}|e:${inviteeKey}`;
+  const titleKey = call.title.toLowerCase().replace(/[^a-z0-9]+/g, " ").trim().slice(0, 60);
+  return `${bucket}|t:${titleKey || call.id}`;
+}
+
+export function repReminderKey(call: ScheduledCall, repEmail: string): string {
+  return `${callReminderBaseKey(call)}::${repEmail.trim().toLowerCase()}`;
+}
+
+/** Keep only reminder entries recorded within the last `maxAgeDays` days. */
+export function pruneRemindedMap(
+  map: Record<string, string> | null | undefined,
+  nowMs: number,
+  maxAgeDays = 7,
+): Record<string, string> {
+  if (!map || typeof map !== "object") return {};
+  const cutoff = nowMs - maxAgeDays * 86_400_000;
+  const out: Record<string, string> = {};
+  for (const [k, v] of Object.entries(map)) {
+    if (typeof v !== "string") continue;
+    const ts = Date.parse(v);
+    if (Number.isFinite(ts) && ts >= cutoff) out[k] = v;
+  }
+  return out;
+}
+
+/** Filter calls starting between `windowMin` and `windowMax` minutes from `nowMs`. */
+export function filterCallsDueForReminder(
+  calls: ScheduledCall[],
+  nowMs: number,
+  windowMin = REMINDER_MIN_MINUTES,
+  windowMax = REMINDER_MAX_MINUTES,
+): ScheduledCall[] {
+  const minMs = nowMs + windowMin * 60_000;
+  const maxMs = nowMs + windowMax * 60_000;
+  return calls.filter((c) => {
+    const startMs = Date.parse(c.startTime);
+    return Number.isFinite(startMs) && startMs >= minMs && startMs <= maxMs;
+  });
+}
+
+/** Build the 1-hour-before Slack DM payload for a single call and rep. */
+export function formatOneHourReminderMessages(
+  pc: PreparedCall,
+  repName: string,
+  minutesUntil: number,
+): SlackMessagePayload[] {
+  const d = pc.dossier;
+  const firstName = repName.split(/\s+/)[0] || repName;
+  const time = formatTimePt(d.call.startTime);
+  const firmOrName = d.firmName ?? d.call.invitees[0]?.name ?? d.call.title;
+  const rounded = Math.max(1, Math.round(minutesUntil));
+  const whenLabel = rounded >= 50 && rounded <= 70 ? "~1 hour" : `${rounded} min`;
+  const headerText = `Call in ${whenLabel} — ${firmOrName}`.slice(0, 150);
+
+  const blocks: SlackBlock[] = [
+    {
+      type: "header",
+      text: { type: "plain_text", text: headerText, emoji: true },
+    },
+    {
+      type: "section",
+      text: {
+        type: "mrkdwn",
+        text: `Heads up ${esc(firstName)} — your *${esc(time)}* call with *${esc(firmOrName)}* starts in *${esc(whenLabel)}*. Reply in this thread if you want me to research anything else before you hop on.`,
+      },
+    },
+    ...callBlocks(pc, false),
+  ];
+
+  return [{
+    text: `Call in ${whenLabel}: ${firmOrName} at ${time}`,
     blocks,
   }];
 }

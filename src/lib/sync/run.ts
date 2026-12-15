@@ -25,7 +25,7 @@ export type SyncKind =
   | "reconcile_contacts" | "reconcile_contacts_full";
 
 /** Kinds recorded in `sync_runs` that are not run by `runSync` itself. */
-export type RecordedKind = SyncKind | "cases_probe" | "call_prep";
+export type RecordedKind = SyncKind | "cases_probe" | "call_prep" | "call_prep_reminders";
 
 type Sb = ReturnType<typeof supabaseService>;
 

@@ -1,13 +1,18 @@
 import { describe, expect, it } from "vitest";
 import {
   buildPrepPrompt,
+  callReminderBaseKey,
   dedupeScheduledCalls,
   fallbackBriefing,
+  filterCallsDueForReminder,
+  formatOneHourReminderMessages,
   formatRepPrepMessages,
   formatTeamDigestMessages,
   groupCallsByRep,
   pacificDayBounds,
   parseBriefingJson,
+  pruneRemindedMap,
+  repReminderKey,
   shouldRunScheduledPrep,
   type CallDossier,
   type PreparedCall,
@@ -185,5 +190,48 @@ describe("prompt, JSON parsing, fallback, rep grouping, and Slack formatting", (
     const blocks = Array.from({ length: 100 }, (_, i) => ({ type: "divider", i }));
     const chunks = chunkBlocks(blocks, 45);
     expect(chunks.map((c) => c.length)).toEqual([45, 45, 10]);
+  });
+});
+
+describe("1-hour-before-call reminder helpers", () => {
+  it("builds stable idempotency keys across Calendly & HubSpot and changes key on reschedule", () => {
+    const cal = makeCall({ id: "cal:abc", source: "calendly", startTime: "2026-12-15T20:00:00.000Z" });
+    const hs = makeCall({ id: "hs:999", source: "hubspot", startTime: "2026-12-15T20:02:00.000Z" });
+    expect(callReminderBaseKey(cal)).toBe(callReminderBaseKey(hs));
+    expect(repReminderKey(cal, "Chris@SilentWitness.ai")).toBe(repReminderKey(hs, "chris@silentwitness.ai"));
+
+    const rescheduled = makeCall({ id: "cal:abc", startTime: "2026-12-15T21:00:00.000Z" });
+    expect(callReminderBaseKey(rescheduled)).not.toBe(callReminderBaseKey(cal));
+  });
+
+  it("filters calls due within the 15-70 minute window and prunes >7d entries", () => {
+    const nowMs = Date.parse("2026-12-15T19:00:00.000Z");
+    const calls = [
+      makeCall({ id: "too-soon", startTime: "2026-12-15T19:10:00.000Z" }), // 10 min
+      makeCall({ id: "right-on-time", startTime: "2026-12-15T20:00:00.000Z" }), // 60 min
+      makeCall({ id: "late-booking", startTime: "2026-12-15T19:30:00.000Z" }), // 30 min
+      makeCall({ id: "too-far", startTime: "2026-12-15T20:30:00.000Z" }), // 90 min
+    ];
+    const due = filterCallsDueForReminder(calls, nowMs);
+    expect(due.map((c) => c.id)).toEqual(["right-on-time", "late-booking"]);
+
+    const pruned = pruneRemindedMap(
+      {
+        old: "2026-12-01T12:00:00.000Z",
+        recent: "2026-12-14T12:00:00.000Z",
+      },
+      nowMs,
+      7,
+    );
+    expect(Object.keys(pruned)).toEqual(["recent"]);
+  });
+
+  it("formats 1-hour-before DM payload with firm name, timing, and thread hint", () => {
+    const dossier = makeDossier();
+    const pc: PreparedCall = { dossier, briefing: fallbackBriefing(dossier), usedFallback: false };
+    const msgs = formatOneHourReminderMessages(pc, "Chris Sanz", 60);
+    expect(msgs).toHaveLength(1);
+    expect(msgs[0].text).toContain("Call in ~1 hour: Doe Injury Law");
+    expect(msgs[0].blocks?.length).toBeGreaterThan(4);
   });
 });
