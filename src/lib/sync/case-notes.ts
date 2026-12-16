@@ -35,6 +35,7 @@ const SOURCE_LABELS: Record<string, string> = {
   hubspot_intake: "submitted through the intake form",
   manual: "entered by hand",
   stripe_invoice: "entered by Silent Witness on the firm's behalf (Stripe-invoiced)",
+  newton_internal: "submitted in the newton@silentwitness.ai workspace",
   reprocessed: "re-processed in the new UI and reviewed",
 };
 

@@ -8,6 +8,7 @@
  */
 import {
   PostHogProvider, EXCLUDED_CASE_IDS, TEST_ACCOUNT_IDS, TEST_EMAILS, REAL_DESPITE_STAFF_EMAIL, isTestCaseActor,
+  NEWTON_INTERNAL_ACCOUNT_ID, NEWTON_CASES_FROM,
   FREE_EMAIL_DOMAINS, type PostHogCase, type PostHogIntake, type PostHogSignup,
 } from "@/lib/cases/provider";
 import { env } from "@/lib/env";
@@ -388,7 +389,42 @@ export async function syncCases() {
     }
     portalCase.set(it.caseId, { companyId, submittedAt: it.submittedAt });
   }
+  // Cases submitted into the `newton@silentwitness.ai` internal workspace from
+  // Dec 2026 onward (owner-confirmed 2026-12-16). Stored with no creator or
+  // account (so the internal purge never drops them), no company (so they do
+  // not corrupt firm rollups), `source='newton_internal'` (exempt from the
+  // unmapped-case health trap), and `revenue_amount=0` (Stripe remains the
+  // revenue source of truth). May-Nov test cases on this account stay out.
+  const newtonCase = new Map<string, { submittedAt: string | null }>();
+  for (const it of phIntakes) {
+    if (!it.caseId || portalCase.has(it.caseId)) continue;
+    const isNewtonTarget =
+      it.targetAccountId === NEWTON_INTERNAL_ACCOUNT_ID ||
+      it.accountId === NEWTON_INTERNAL_ACCOUNT_ID;
+    if (!isNewtonTarget) continue;
+    if (!it.submittedAt || it.submittedAt.slice(0, 10) < NEWTON_CASES_FROM) continue;
+    const prev = newtonCase.get(it.caseId);
+    if (!prev || (it.submittedAt < (prev.submittedAt ?? "9999"))) {
+      newtonCase.set(it.caseId, { submittedAt: it.submittedAt });
+    }
+  }
   const phCaseIds = new Set(phCases.map((c) => c.caseId));
+  // Ensure every qualifying newton intake submission enters the loop even if
+  // listAllCases/listCasesFromUrls didn't return a row for it yet.
+  for (const [cid, info] of newtonCase) {
+    if (!phCaseIds.has(cid)) {
+      phCases.push({
+        caseId: cid,
+        accountId: NEWTON_INTERNAL_ACCOUNT_ID,
+        creatorEmail: null,
+        submittedAt: info.submittedAt,
+        completedAt: null,
+        deliveredAt: null,
+        analysisType: null,
+      });
+      phCaseIds.add(cid);
+    }
+  }
 
   // Oldest first: stand-in slots are single-use, so the pairing (and therefore
   // which cases get skipped) must not depend on PostHog's row order.
@@ -399,17 +435,20 @@ export async function syncCases() {
 
   for (const pc of phCases) {
     // A portal case has a known customer behind it, so the analysts working it
-    // must not read as "this is an internal case".
+    // must not read as "this is an internal case". Same exemption for Dec 2026+
+    // cases submitted into the newton@silentwitness.ai workspace.
     const portal = portalCase.get(pc.caseId);
-    if (!portal && isTestCaseActor(pc.creatorEmail, pc.accountId)) continue;
+    const newton = newtonCase.get(pc.caseId);
+    if (!portal && !newton && isTestCaseActor(pc.creatorEmail, pc.accountId)) continue;
     if (EXCLUDED_CASE_IDS.includes(pc.caseId)) continue;
     stats.posthog += 1;
 
     // firm match: account id -> else creator email (domain, then the HubSpot
     // contact's company) with a bootstrap mapping
-    let companyId: string | null =
-      (pc.accountId && byAccount.get(pc.accountId)) || null;
-    if (!companyId) {
+    let companyId: string | null = newton
+      ? null
+      : (pc.accountId && byAccount.get(pc.accountId)) || null;
+    if (!companyId && !newton) {
       const viaEmail = companyForEmail(pc.creatorEmail);
       if (viaEmail) {
         companyId = viaEmail;
@@ -432,7 +471,7 @@ export async function syncCases() {
     // (a case can appear via report events without a case_created event).
     // A portal case is dated by its submission: its other events belong to the
     // analyst picking it up, which can be days later.
-    const submittedAt = portal?.submittedAt ?? pc.submittedAt ?? pc.completedAt ?? pc.deliveredAt;
+    const submittedAt = portal?.submittedAt ?? newton?.submittedAt ?? pc.submittedAt ?? pc.completedAt ?? pc.deliveredAt;
 
     // Skip discovered cases that a hand-entered row already stands in for. Only
     // skip NEW ones; never delete a case a human/CS already curated.
@@ -455,12 +494,15 @@ export async function syncCases() {
       delivered_date: pc.deliveredAt,
     };
     const existing = existingById.get(pc.caseId);
+    const stripActor = Boolean(portal || newton);
     if (!existing) {
       inserts.push({
         case_id: pc.caseId,
         sw_id: pc.caseId,
         company_hubspot_id: companyId,
-        case_name: `Case ${pc.caseId.replace(/^case_/, "").slice(0, 8)}`,
+        case_name: newton
+          ? `Case ${pc.caseId.replace(/^case_/, "").slice(0, 8)} (newton@silentwitness.ai)`
+          : `Case ${pc.caseId.replace(/^case_/, "").slice(0, 8)}`,
         case_status: derivedStatus(dates),
         submitted_date: submittedAt,
         submitted_at: submittedAt,
@@ -468,15 +510,14 @@ export async function syncCases() {
         delivered_date: pc.deliveredAt,
         delivered_at: pc.deliveredAt,
         analysis_type: pc.analysisType,
-        source: "posthog",
-        // A portal case has no submitter identity, and its only actors are the
-        // analysts. Storing one of those here would be wrong on the face of it
-        // AND fatal: the purge at the top of this sync deletes any case whose
-        // creator is a silentwitness.ai address or whose account is the internal
-        // one, so the row would be dropped again on every run.
-        posthog_account_id: portal ? null : pc.accountId,
-        creator_email: portal ? null : pc.creatorEmail,
-        revenue_amount: 250,
+        source: newton ? "newton_internal" : "posthog",
+        // A portal or newton-internal case has staff actors. Storing one here
+        // would be fatal: the purge at the top of this sync deletes any case
+        // whose creator is a silentwitness.ai address or whose account is in
+        // TEST_ACCOUNT_IDS, so the row would be dropped again on every run.
+        posthog_account_id: stripActor ? null : pc.accountId,
+        creator_email: stripActor ? null : pc.creatorEmail,
+        revenue_amount: newton ? 0 : 250,
         updated_at: new Date().toISOString(),
       });
     } else {
@@ -484,7 +525,7 @@ export async function syncCases() {
       // override a CS-set issue_open / cancelled).
       const row: Record<string, unknown> = {
         company_hubspot_id: companyId ?? existing.company_hubspot_id,
-        ...(portal ? { posthog_account_id: null, creator_email: null } : {}),
+        ...(stripActor ? { posthog_account_id: null, creator_email: null } : {}),
         completed_date: pc.completedAt,
         delivered_date: pc.deliveredAt,
         delivered_at: pc.deliveredAt,
@@ -496,7 +537,7 @@ export async function syncCases() {
       const existingBad = !existingSubmitted ||
         Number.isNaN(existingSubmitted.getTime()) ||
         existingSubmitted.getUTCFullYear() < 2015;
-      if (submittedAt && (existingBad || portal)) {
+      if (submittedAt && (existingBad || portal || newton)) {
         row.submitted_date = submittedAt;
         row.submitted_at = submittedAt;
       }
@@ -515,8 +556,9 @@ export async function syncCases() {
     // actors calls it internal and leaves it out of this index, which is how a
     // hand-entered stand-in for it gets recreated as a duplicate every run.
     const portal = portalCase.get(pc.caseId);
-    const submittedAt = portal?.submittedAt ?? pc.submittedAt;
-    if (!portal && isTestCaseActor(pc.creatorEmail, pc.accountId)) continue;
+    const newton = newtonCase.get(pc.caseId);
+    const submittedAt = portal?.submittedAt ?? newton?.submittedAt ?? pc.submittedAt;
+    if (!portal && !newton && isTestCaseActor(pc.creatorEmail, pc.accountId)) continue;
     if (!submittedAt || EXCLUDED_CASE_IDS.includes(pc.caseId)) continue;
     const cid = resolvedCompany.get(pc.caseId) ??
       ((pc.accountId && byAccount.get(pc.accountId)) || null);

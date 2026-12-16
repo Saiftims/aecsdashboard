@@ -117,6 +117,16 @@ export const TEST_ACCOUNT_IDS = [
   "acc_d9a5094383384e00a5aafb15225d5f78", // diegodf (dev)
 ];
 
+/** The `newton@silentwitness.ai` internal workspace account. Starting Dec 2026
+ * (owner-confirmed 2026-12-16: "add the newton@silentwitness.ai cases for our
+ * december case number? include them all as cases on our gtm dashboard"),
+ * cases submitted via intake into this workspace count toward dashboard case
+ * totals (stored with `source='newton_internal'`, `revenue_amount=0`, and no
+ * creator/account so the internal purge never drops them and May–Nov test
+ * cases stay excluded). */
+export const NEWTON_INTERNAL_ACCOUNT_ID = "acc_288f6554fd2e4e0d850a734d25f2f799";
+export const NEWTON_CASES_FROM = "2026-12-01";
+
 /** Local-part prefixes (before @) marking the three internal people, in any
  * variation: diegodf@, diego+asda@, diegodf+30@, saif+1@, saif.altimims@,
  * sachi*@. Prefix (not substring) so real firms like sandiegolaw@ never match. */
