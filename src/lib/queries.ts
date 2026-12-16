@@ -1442,16 +1442,27 @@ export async function retentionReport(): Promise<RetentionReport> {
   };
   const nowIdx = now.getUTCFullYear() * 12 + now.getUTCMonth();
 
-  const [{ data: caseRows }, { data: demoRows }, { data: companyRows }, { data: stripeSubs }] = await Promise.all([
+  type RetentionCaseRow = { case_id: string; company_hubspot_id: string | null; submitted_date: string | null };
+  type RetentionDealRow = {
+    hubspot_id: string; name: string | null; stage: string | null; is_activation: boolean | null;
+    hs_created_at: string | null; primary_contact_id: string | null; properties: Record<string, unknown> | null;
+  };
+  const [caseRows, demoRows, companyRows, { data: stripeSubs }] = await Promise.all([
     // Include unattributed rows (company_hubspot_id null). Those are
     // analyst-worked matters the firm cannot be named from telemetry; they
     // still count in monthly volume and revenue. Cohorts / new-firms below
-    // skip them because they have no firm to retain.
-    sb.from("cases").select("case_id, company_hubspot_id, submitted_date"),
-    sb.from("deals").select("hubspot_id, name, is_activation, hs_created_at, primary_contact_id, properties"),
+    // skip them because they have no firm to retain. Paged because tables
+    // grow past PostgREST's silent 1,000-row cap (deals hit 1,424 in Dec
+    // 2026 and dropped newest December demos until paged).
+    selectAll<RetentionCaseRow>("cases", "case_id, company_hubspot_id, submitted_date", "case_id"),
+    selectAll<RetentionDealRow>(
+      "deals",
+      "hubspot_id, name, stage, is_activation, hs_created_at, primary_contact_id, properties",
+      "hubspot_id",
+    ),
     // select(*) so subscription_ended_at is present after migration 0006;
     // paged because companies is past PostgREST's 1,000-row cap.
-    selectAll<CompanyRow>("companies").then((data) => ({ data })),
+    selectAll<CompanyRow>("companies"),
     sb.from("stripe_subscriptions")
       .select("company_hubspot_id, status, monthly_cents, billed_cents, started_at, cancelled_at, is_internal"),
   ]);
@@ -1658,6 +1669,10 @@ export async function retentionReport(): Promise<RetentionReport> {
     const props = (d.properties ?? {}) as Record<string, unknown>;
     const demoDate = typeof props.sw_demo_date === "string" && props.sw_demo_date
       ? props.sw_demo_date.slice(0, 10) : null;
+    // Webinar registrations briefly touched Demo Scheduled on Dec 5-6 2026
+    // before being moved to Webinar registrations; with no demo date they are
+    // not booked demos.
+    if (d.stage === SALES_STAGES.webinarRegistrations && !demoDate) continue;
     if (demoDate && demoDate >= todayKey) upcomingDemos.push({ dealId: d.hubspot_id, demoDate });
     const at = props.sw_demo_booked_at;
     if (typeof at !== "string" || !at) continue;

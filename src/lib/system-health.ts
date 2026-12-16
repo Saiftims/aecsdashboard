@@ -161,19 +161,23 @@ export async function systemHealth(): Promise<SystemHealth> {
     sb.from("sync_runs").select(runSelect).eq("kind", k).eq("status", "ok").order("started_at", { ascending: false }).limit(1),
   ])).then((rs) => rs.flatMap((r) => (r.data ?? []) as Run[]));
 
+  type HealthCase = { case_id: string; sw_id: string | null; company_hubspot_id: string | null; submitted_date: string | null; source: string | null; creator_email: string | null; case_name: string | null; hubspot_note_id: string | null };
+  type HealthMetaLead = { leadgen_id: string; created_time: string; full_name: string | null; email: string | null; company: string | null; is_test: boolean; hubspot_pushed_at: string | null; hubspot_deal_id: string | null };
+  type HealthDeal = { hubspot_id: string; name: string | null; pipeline: string | null; stage_label: string | null; company_hubspot_id: string | null; primary_contact_id: string | null; is_activation: boolean | null; closed_at: string | null; hs_created_at: string | null };
+
   const [
-    runs, companies, firmMappings, { data: cases }, { data: stripeCustomers }, { data: subs }, { data: metaLeads },
-    { data: deals }, { data: lastQuo }, { data: lastPay }, { data: lastSpend }, { data: lastDeal }, { data: lastActivity },
+    runs, companies, firmMappings, casesRaw, { data: stripeCustomers }, { data: subs }, metaLeadsRaw,
+    dealsRaw, { data: lastQuo }, { data: lastPay }, { data: lastSpend }, { data: lastDeal }, { data: lastActivity },
     { data: lastSignup }, { data: uiRows }, token, { data: caseInvoices }, { data: recentRuns },
   ] = await Promise.all([
     latestRunsByKind,
     selectAll<Co>("companies", "hubspot_id, name, domain, signed_up_at, first_case_at", "hubspot_id"),
     selectAll<{ hubspot_company_id: string }>("firm_mapping", "hubspot_company_id", "sw_account_id"),
-    sb.from("cases").select("case_id, sw_id, company_hubspot_id, submitted_date, source, creator_email, case_name, hubspot_note_id").order("submitted_date", { ascending: false }).limit(2000),
+    selectAll<HealthCase>("cases", "case_id, sw_id, company_hubspot_id, submitted_date, source, creator_email, case_name, hubspot_note_id", "case_id"),
     sb.from("stripe_customers").select("customer_id, email, name, company_hubspot_id, is_internal"),
     sb.from("stripe_subscriptions").select("subscription_id, company_hubspot_id, status, is_internal, customer_id"),
-    sb.from("meta_leads").select("leadgen_id, created_time, full_name, email, company, is_test, hubspot_pushed_at, hubspot_deal_id").order("created_time", { ascending: false }).limit(1000),
-    sb.from("deals").select("hubspot_id, name, pipeline, stage_label, company_hubspot_id, primary_contact_id, is_activation, closed_at, hs_created_at").order("hs_created_at", { ascending: false }).limit(3000),
+    selectAll<HealthMetaLead>("meta_leads", "leadgen_id, created_time, full_name, email, company, is_test, hubspot_pushed_at, hubspot_deal_id", "leadgen_id"),
+    selectAll<HealthDeal>("deals", "hubspot_id, name, pipeline, stage_label, company_hubspot_id, primary_contact_id, is_activation, closed_at, hs_created_at", "hubspot_id"),
     sb.from("quo_calls").select("created_at").order("created_at", { ascending: false }).limit(1),
     sb.from("stripe_payments").select("created_at").order("created_at", { ascending: false }).limit(1),
     sb.from("meta_ad_spend_daily").select("day, spend_cents").order("day", { ascending: false }).limit(3),
@@ -187,6 +191,9 @@ export async function systemHealth(): Promise<SystemHealth> {
     // Recent window only for the "stuck running" check below.
     sb.from("sync_runs").select(runSelect).eq("status", "running").order("started_at", { ascending: false }).limit(50),
   ]);
+  const cases = [...casesRaw].sort((a, b) => (b.submitted_date ?? "").localeCompare(a.submitted_date ?? ""));
+  const metaLeads = [...metaLeadsRaw].sort((a, b) => (b.created_time ?? "").localeCompare(a.created_time ?? ""));
+  const deals = [...dealsRaw].sort((a, b) => (b.hs_created_at ?? "").localeCompare(a.hs_created_at ?? ""));
 
   // ---- feeds ----
   const byStart = (a: Run, b: Run) => Date.parse(b.started_at) - Date.parse(a.started_at);

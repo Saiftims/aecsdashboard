@@ -2,7 +2,7 @@ import { redirect } from "next/navigation";
 import { MappingEditor, SettingField, SyncButton } from "@/components/admin-widgets";
 import { Badge, Card, CardBody, CardHeader, PageHeader, Table } from "@/components/ui";
 import { loadSettings } from "@/lib/settings";
-import { currentAppUser, supabaseService } from "@/lib/supabase/server";
+import { currentAppUser, selectAll, supabaseService } from "@/lib/supabase/server";
 
 export const dynamic = "force-dynamic";
 
@@ -12,13 +12,14 @@ export default async function SettingsPage() {
 
   const sb = supabaseService();
   const settings = await loadSettings();
-  const [{ data: companies }, { data: mappings }, { data: syncs }, { data: cases }] =
+  const [companiesRaw, { data: mappings }, { data: syncs }, cases] =
     await Promise.all([
-      sb.from("companies").select("hubspot_id, name, domain").order("name"),
+      selectAll<{ hubspot_id: string; name: string | null; domain: string | null }>("companies", "hubspot_id, name, domain", "hubspot_id"),
       sb.from("firm_mapping").select("*"),
       sb.from("sync_runs").select("*").order("started_at", { ascending: false }).limit(15),
-      sb.from("cases").select("sw_account_id, sw_organization_id"),
+      selectAll<{ sw_account_id: string | null; sw_organization_id: string | null }>("cases", "sw_account_id, sw_organization_id", "case_id"),
     ]);
+  const companies = [...companiesRaw].sort((a, b) => (a.name ?? "").localeCompare(b.name ?? ""));
 
   const mappingByCompany = new Map((mappings ?? []).map((m) => [m.hubspot_company_id, m]));
   const swIds = [...new Set(

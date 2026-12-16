@@ -155,7 +155,7 @@ export async function unitEconomicsSnapshot(): Promise<UnitEconomicsSnapshot> {
   type SpendRow = { day: string; spend_cents: number; leads: number };
   type CompanyRow = { hubspot_id: string; name: string; domain: string | null; signed_up_at: string | null };
   type CaseRow = { company_hubspot_id: string | null; submitted_date: string | null; revenue_amount: number | null };
-  const [deals, { data: subs }, contacts, companies, { data: spendDays }, current, { data: caseRows }, facts, { data: metaRows }] = await Promise.all([
+  const [deals, { data: subs }, contacts, companies, { data: spendDays }, current, caseRows, facts, metaRows] = await Promise.all([
     selectAll<DealRow>("deals", "name, is_activation, hs_created_at, company_hubspot_id, properties"),
     sb.from("stripe_subscriptions")
       .select("company_hubspot_id, billed_cents, monthly_cents, status, is_internal, started_at"),
@@ -163,9 +163,9 @@ export async function unitEconomicsSnapshot(): Promise<UnitEconomicsSnapshot> {
     selectAll<CompanyRow>("companies", "hubspot_id, name, domain, signed_up_at"),
     sb.from("meta_ad_spend_daily").select("day, spend_cents, leads"),
     subscribersReport(now),
-    sb.from("cases").select("company_hubspot_id, submitted_date, revenue_amount"),
+    selectAll<CaseRow>("cases", "company_hubspot_id, submitted_date, revenue_amount", "case_id"),
     loadRevenueFacts(),
-    sb.from("meta_leads").select("email, is_test"),
+    selectAll<{ email: string | null; is_test: boolean | null }>("meta_leads", "email, is_test", "leadgen_id"),
   ]);
   // The Meta lead archive names people HubSpot never stamped a source on:
   // on 2026-10-21 six of the 23 "source not recorded" customers (Griffin,

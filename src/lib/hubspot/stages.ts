@@ -8,9 +8,11 @@ export const SALES_STAGES = {
   /** Added 2026-10-13: every new Meta form fill lands here under Alex. */
   unqualified: "6219565278",
   mql: "5242041534",
+  expleeMql: "6640466117",
   attemptingContact: "5242041535",
   connected: "5656197328",
   qualified: "5656197329",
+  noShowAfterDemo: "6640672966",
   demoScheduled: "5242041536",
   demoCompleted: "5603791089",
   firstCaseIdentified: "5242041537",
@@ -18,14 +20,17 @@ export const SALES_STAGES = {
   closedWon: "closedwon",
   closedLost: "closedlost",
   nurture: "5243024611",
+  webinarRegistrations: "6640672965",
 } as const;
 
 export const SALES_STAGE_ORDER: string[] = [
   SALES_STAGES.unqualified,
   SALES_STAGES.mql,
+  SALES_STAGES.expleeMql,
   SALES_STAGES.attemptingContact,
   SALES_STAGES.connected,
   SALES_STAGES.qualified,
+  SALES_STAGES.noShowAfterDemo,
   SALES_STAGES.demoScheduled,
   SALES_STAGES.demoCompleted,
   SALES_STAGES.firstCaseIdentified,
@@ -33,14 +38,17 @@ export const SALES_STAGE_ORDER: string[] = [
   SALES_STAGES.closedWon,
   SALES_STAGES.closedLost,
   SALES_STAGES.nurture,
+  SALES_STAGES.webinarRegistrations,
 ];
 
 export const SALES_STAGE_LABELS: Record<string, string> = {
   [SALES_STAGES.unqualified]: "Unqualified Lead",
   [SALES_STAGES.mql]: "New MQL",
+  [SALES_STAGES.expleeMql]: "Explee MQL",
   [SALES_STAGES.attemptingContact]: "Attempting Contact",
   [SALES_STAGES.connected]: "Connected",
   [SALES_STAGES.qualified]: "Qualified",
+  [SALES_STAGES.noShowAfterDemo]: "No show/No response after demo",
   [SALES_STAGES.demoScheduled]: "Demo Scheduled",
   [SALES_STAGES.demoCompleted]: "Demo Completed",
   [SALES_STAGES.firstCaseIdentified]: "First Case Identified",
@@ -48,6 +56,7 @@ export const SALES_STAGE_LABELS: Record<string, string> = {
   [SALES_STAGES.closedWon]: "Closed Won",
   [SALES_STAGES.closedLost]: "Closed Lost",
   [SALES_STAGES.nurture]: "Nurture",
+  [SALES_STAGES.webinarRegistrations]: "Webinar registrations",
 };
 
 /** Virtual activation pipeline: stored in the `sw_activation_stage` deal
