@@ -416,6 +416,85 @@ export function MonthlyNewFirmsChart({
   );
 }
 
+/** Demos booked vs demos run per month (owner, 2026-12-17: show both on the
+ * monthly chart; the delta is the no-shows / uncompleted, plus upcoming in the
+ * current month). Clicking the booked bar drills into booked deals; clicking
+ * the ran bar drills into demos run. */
+export function MonthlyDemosChart({
+  data,
+  target,
+  stretch,
+}: {
+  data: {
+    month: string;
+    key: string;
+    booked: number;
+    ran: number;
+    delta: number;
+    noShows: number;
+    upcoming: number;
+  }[];
+  target?: number;
+  /** Stretch goal, drawn as a second, amber dotted line above the target. */
+  stretch?: number;
+}) {
+  const router = useRouter();
+  const maxVal = Math.max(
+    target ?? 0,
+    stretch ?? 0,
+    ...data.map((d) => Math.max(d.booked, d.ran)),
+    1,
+  );
+  const go = (base: string, index: number | string | null | undefined) => {
+    const key = data[Number(index)]?.key;
+    if (index != null && key) router.push(`${base}${key}`);
+  };
+  return (
+    <ResponsiveContainer width="100%" height={240}>
+      <BarChart
+        data={data}
+        margin={{ top: 8, right: target || stretch ? 64 : 8 }}
+        style={{ cursor: "pointer" }}
+        onClick={(state: { activeIndex?: number | string | null } | null) => go("/drill/month_booked_", state?.activeIndex)}
+      >
+        <CartesianGrid strokeDasharray="3 3" vertical={false} />
+        <XAxis dataKey="month" tick={{ fontSize: 11 }} />
+        <YAxis allowDecimals={false} width={32} domain={[0, Math.ceil(maxVal * 1.15)]} />
+        <Tooltip
+          labelFormatter={(label, payload) => {
+            const d = payload?.[0]?.payload as (typeof data)[number] | undefined;
+            if (!d) return label;
+            const rate = d.booked > 0 ? Math.round((d.ran / d.booked) * 100) : 0;
+            const gapNote = d.delta > 0
+              ? ` · Δ ${d.delta} (${d.upcoming > 0 ? `${d.upcoming} upcoming, ` : ""}${d.noShows > 0 ? `${d.noShows} flagged no-show` : "no-shows / uncompleted"})`
+              : "";
+            return `${label} · ${rate}% ran${gapNote}`;
+          }}
+        />
+        <Legend wrapperStyle={{ fontSize: 11 }} />
+        <Bar
+          dataKey="booked"
+          name="Demos booked"
+          fill={C.blue}
+          radius={[4, 4, 0, 0]}
+          cursor="pointer"
+          onClick={(_: unknown, index: number) => go("/drill/month_booked_", index)}
+        />
+        <Bar
+          dataKey="ran"
+          name="Demos run"
+          fill={C.green}
+          radius={[4, 4, 0, 0]}
+          cursor="pointer"
+          onClick={(_: unknown, index: number) => go("/drill/month_demos_", index)}
+        />
+        {target ? targetLine(target, `Target ${target}`) : null}
+        {stretch ? targetLine(stretch, `Stretch ${stretch}`, C.amber) : null}
+      </BarChart>
+    </ResponsiveContainer>
+  );
+}
+
 /** Called as a function, not rendered as a component: recharts only draws
  * a ReferenceLine that is a direct child of the chart. */
 function targetLine(y: number, label: string, colour: string = C.text) {

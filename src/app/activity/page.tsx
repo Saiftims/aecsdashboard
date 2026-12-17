@@ -1,6 +1,6 @@
 import { redirect } from "next/navigation";
 import {
-  DailyActivityChart, FunnelChart, MonthlyBarChart, MonthlyMqlChart,
+  DailyActivityChart, FunnelChart, MonthlyBarChart, MonthlyDemosChart, MonthlyMqlChart,
   MonthlyNewFirmsChart,
   MonthlyRevenueChart,
 } from "@/components/charts";
@@ -238,27 +238,37 @@ export default async function ActivityPage() {
       <Section title="Monthly demos">
         <Card>
           <CardHeader
-            title="Demos booked per month"
+            title="Demos booked vs run per month"
             action={
               <span>
                 {progress(thisMonth(retention.monthlyDemosBooked)?.count ?? 0, targets.demos, targets.stretch.demos)}
                 {" \u00b7 "}
-                {upcomingThisMonth} on the calendar for the rest of {thisMonthLabel.slice(0, 3)}
+                {thisMonth(retention.monthlyDemos)?.count ?? 0} ran this month
+                {" \u00b7 "}
+                {upcomingThisMonth} upcoming in {thisMonthLabel.slice(0, 3)}
                 {upcomingLater > 0 ? `, ${upcomingLater} later` : ""}
                 {" \u00b7 "}
-                {retention.monthlyDemosBooked.reduce((s, m) => s + m.count, 0)} booked all-time
+                {retention.monthlyDemosBooked.reduce((s, m) => s + m.count, 0)} booked / {retention.monthlyDemos.reduce((s, m) => s + m.count, 0)} ran all-time
               </span>
             }
           />
           <CardBody>
-            <MonthlyBarChart data={retention.monthlyDemosBooked} color="hsl(160 55% 42%)"
-              target={targets.demos} stretch={targets.stretch.demos} drillBase="/drill/month_booked_" />
+            <MonthlyDemosChart
+              data={retention.monthlyDemosSummary}
+              target={targets.demos}
+              stretch={targets.stretch.demos}
+            />
           </CardBody>
           <Note>
-            The month a demo was BOOKED {"\u2014"} first entry into Demo Scheduled,
-            whether a rep booked it or the lead self-served on Calendly {"\u2014"} whatever
-            date the demo itself is set for. A no-show still counts as booked. Before
-            Aug 2026 nothing was stamped at booking, so the demos that ran stand in there.
+            Booked (blue) is first entry into Demo Scheduled (whatever date the
+            demo is set for); Ran (green) is evidence-backed attendance
+            (Read.ai recording, Completed HubSpot meeting, post-demo recap, or
+            downstream progression). The delta is no-shows / uncompleted slots
+            (plus upcoming bookings in the current month). Any no-show or
+            premature deal in Demo Completed is automatically moved back to
+            Demo Scheduled in HubSpot. Click a blue bar for booked deals or a
+            green bar for demos run. Before Aug 2026 nothing was stamped at
+            booking, so demos run stand in there.
           </Note>
         </Card>
       </Section>

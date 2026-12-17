@@ -616,12 +616,27 @@ async function monthDrill(metric: string): Promise<DrillResult | null> {
       };
     }
     const selfServe = list.filter((x) => x.selfServe).length;
+    const attended = list.filter((x) => x.status === "attended").length;
+    const noShow = list.filter((x) => x.status === "no_show").length;
+    const upcoming = list.filter((x) => x.status === "upcoming").length;
+    const statusLabel: Record<string, string> = {
+      attended: "ran",
+      no_show: "no-show",
+      upcoming: "upcoming",
+      pending: "unconfirmed",
+    };
     const day = (iso: string) => new Date(`${iso}T00:00:00Z`)
       .toLocaleDateString("en-US", { month: "short", day: "numeric", timeZone: "UTC" });
+    const summaryParts = [
+      `${attended} ran`,
+      noShow ? `${noShow} no-show` : null,
+      upcoming ? `${upcoming} upcoming` : null,
+      `${list.length - selfServe} by rep, ${selfServe} self-serve`,
+    ].filter(Boolean).join(" · ");
     return {
-      label: `Demos booked — ${monthLabel} · ${list.length} (${list.length - selfServe} by a rep, ${selfServe} self-serve)`,
+      label: `Demos booked — ${monthLabel} · ${list.length} (${summaryParts})`,
       rows: list.map((x) => dealRowFor(x.dealId, x.at,
-        `${x.selfServe ? "self-serve" : "booked by rep"}${x.demoDate ? ` · demo ${day(x.demoDate)}` : ""}`)),
+        `${statusLabel[x.status] ?? x.status} · ${x.selfServe ? "self-serve" : "booked by rep"}${x.demoDate ? ` · demo ${day(x.demoDate)}` : ""}`)),
     };
   }
   if (kind === "firms") {

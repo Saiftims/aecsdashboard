@@ -1219,6 +1219,9 @@ export interface RetentionReport {
    * demo TARGET is set in (owner, 2026-11-02). Months before the stamp exists
    * (Aug 2026) show the demos that ran instead, as the investor feed does. */
   monthlyDemosBooked: MonthCount[];
+  /** Combined booked vs ran per month for the Activity chart (owner, 2026-12-17:
+   * show booked and ran side by side; the delta is the no-shows / upcoming). */
+  monthlyDemosSummary: MonthDemoRow[];
   /** Bookings still on the calendar: `sw_demo_date` today or later. */
   upcomingDemos: { dealId: string; demoDate: string }[];
   /** Leads per month, split by source - the same definition and the same
@@ -1254,12 +1257,27 @@ export interface MonthCount {
   count: number;
 }
 
+export interface MonthDemoRow {
+  month: string;
+  key: string;
+  booked: number;
+  ran: number;
+  /** Booked minus ran (clamped >= 0): no-shows + uncompleted; current month also includes upcoming. */
+  delta: number;
+  /** Confirmed no-shows (sw_demo_outcome = 'no_show' and not completed) dated to this month. */
+  noShows: number;
+  /** Active bookings still on the calendar in this month. */
+  upcoming: number;
+}
+
+export type DemoBookedStatus = "attended" | "no_show" | "upcoming" | "pending";
+
 export interface MonthMembers {
   mqls: Record<string, Lead[]>;
   demos: Record<string, { dealId: string; at: string }[]>;
   /** Demos BOOKED in the month (first entry into Demo Scheduled,
    * `sw_demo_booked_at`), whenever the demo itself is due to run. */
-  demosBooked: Record<string, { dealId: string; at: string; demoDate: string | null; selfServe: boolean }[]>;
+  demosBooked: Record<string, { dealId: string; at: string; demoDate: string | null; selfServe: boolean; status: DemoBookedStatus }[]>;
   newFirms: Record<string, {
     companyId: string; at: string; signedUpAt: string | null; firstCaseAt: string | null;
     /** Start of the firm's first paid Stripe plan, if it has had one. */
@@ -1664,6 +1682,7 @@ export async function retentionReport(): Promise<RetentionReport> {
   const DEMO_BOOKED_FROM = "2026-08";
   const todayKey = new Date(nowMs).toISOString().slice(0, 10);
   const upcomingDemos: { dealId: string; demoDate: string }[] = [];
+  const noShowByKey = new Map<string, number>();
   for (const d of demoRows ?? []) {
     if (d.is_activation) continue;
     const props = (d.properties ?? {}) as Record<string, unknown>;
@@ -1674,22 +1693,52 @@ export async function retentionReport(): Promise<RetentionReport> {
     // not booked demos.
     if (d.stage === SALES_STAGES.webinarRegistrations && !demoDate) continue;
     if (demoDate && demoDate >= todayKey) upcomingDemos.push({ dealId: d.hubspot_id, demoDate });
+    const completed = String(props.sw_demo_completed ?? "").toLowerCase() === "true";
+    const outcome = String(props.sw_demo_outcome ?? "").toLowerCase();
     const at = props.sw_demo_booked_at;
+    if (!completed && outcome === "no_show") {
+      const nsMonth = demoDate ? demoDate.slice(0, 7)
+        : (typeof at === "string" && at ? utcMonthKey(new Date(at)) : null);
+      if (nsMonth) noShowByKey.set(nsMonth, (noShowByKey.get(nsMonth) ?? 0) + 1);
+    }
     if (typeof at !== "string" || !at) continue;
     const when = new Date(at);
     if (Number.isNaN(when.getTime())) continue;
+    const status: DemoBookedStatus = completed ? "attended"
+      : outcome === "no_show" ? "no_show"
+      : demoDate && demoDate >= todayKey ? "upcoming"
+      : "pending";
     push(monthMembers.demosBooked, utcMonthKey(when), {
-      dealId: d.hubspot_id, at, demoDate, selfServe: !props.sw_demo_booked_by,
+      dealId: d.hubspot_id, at, demoDate, selfServe: !props.sw_demo_booked_by, status,
     });
   }
   upcomingDemos.sort((a, b) => a.demoDate.localeCompare(b.demoDate));
   const bookedByKey = new Map(countSeries(monthMembers.demosBooked).map((r) => [r.key, r.count]));
-  const monthlyDemosBooked: MonthCount[] = [...new Set([
-    ...monthlyDemos.map((r) => r.key), ...bookedByKey.keys(),
-  ])].sort().map((key) => {
-    const ran = monthlyDemos.find((r) => r.key === key)?.count ?? 0;
+  const ranByKey = new Map(monthlyDemos.map((r) => [r.key, r.count]));
+  const upcomingByKey = new Map<string, number>();
+  for (const u of upcomingDemos) {
+    const mk = u.demoDate.slice(0, 7);
+    upcomingByKey.set(mk, (upcomingByKey.get(mk) ?? 0) + 1);
+  }
+  const demoMonthKeys = [...new Set([...monthlyDemos.map((r) => r.key), ...bookedByKey.keys()])].sort();
+  const monthlyDemosBooked: MonthCount[] = demoMonthKeys.map((key) => {
+    const ran = ranByKey.get(key) ?? 0;
     const booked = bookedByKey.get(key) ?? 0;
     return { month: shortMonthLabel(key), key, count: key < DEMO_BOOKED_FROM ? Math.max(ran, booked) : booked };
+  });
+  const monthlyDemosSummary: MonthDemoRow[] = demoMonthKeys.map((key) => {
+    const ran = ranByKey.get(key) ?? 0;
+    const rawBooked = bookedByKey.get(key) ?? 0;
+    const booked = key < DEMO_BOOKED_FROM ? Math.max(ran, rawBooked) : rawBooked;
+    return {
+      month: shortMonthLabel(key),
+      key,
+      booked,
+      ran,
+      delta: Math.max(0, booked - ran),
+      noShows: noShowByKey.get(key) ?? 0,
+      upcoming: upcomingByKey.get(key) ?? 0,
+    };
   });
 
   const monthlyRevenue = await monthlyRevenueSeries();
@@ -1823,7 +1872,7 @@ export async function retentionReport(): Promise<RetentionReport> {
 
   return {
     funnel, cohorts, monthCols, monthlyCases, monthlyNewFirms, monthlyDemos,
-    monthlyDemosBooked, upcomingDemos,
+    monthlyDemosBooked, monthlyDemosSummary, upcomingDemos,
     monthlyMqls, mqlSourcesKnown, monthlyRevenue, monthMembers,
     frequency: {
       activatedFirms: activated,
