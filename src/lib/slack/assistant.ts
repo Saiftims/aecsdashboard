@@ -215,8 +215,8 @@ const TOOLS = [
       properties: {
         health_bucket: {
           type: "string",
-          enum: ["all", "healthy", "attention", "insufficient", "risk", "churned"],
-          description: "Optional health bucket filter ('attention' covers Needs attention; use 'risk' for At risk).",
+          enum: ["all", "healthy", "attention", "insufficient", "risk", "paused", "churned"],
+          description: "Optional health bucket filter ('attention' covers Needs attention; 'risk' = At risk; 'paused' = Stripe subscription paused; 'churned' = canceled/removed sub or transactional 90d+ inactive).",
         },
         renewal_within_days: {
           type: "number",
@@ -1363,9 +1363,10 @@ async function execGetCsPortfolio(input: {
     needs_attention: all.filter((a) => a.healthBucket === "attention" || a.healthBucket === "insufficient").length,
     insufficient_data: all.filter((a) => a.healthBucket === "insufficient").length,
     at_risk: all.filter((a) => a.healthBucket === "risk").length,
+    paused: all.filter((a) => a.healthBucket === "paused").length,
     churned: all.filter((a) => a.healthBucket === "churned").length,
     expansion_candidates: all.filter((a) => a.expansion).length,
-    total_live_mrr_usd: Math.round(all.filter((a) => !a.churned).reduce((s, a) => s + a.mrr, 0)),
+    total_live_mrr_usd: Math.round(all.filter((a) => !a.churned && !a.paused).reduce((s, a) => s + a.mrr, 0)),
   };
 
   let rows = [...all];

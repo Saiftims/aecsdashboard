@@ -2,8 +2,10 @@
  *
  * Powers the focused Customer Success operational workspace (`/cs`) from live
  * Supabase mirrors of HubSpot, Stripe, PostHog cases, and Read.ai:
- *   - 6 interactive portfolio buckets: Total, Healthy, Needs attention
- *     (including Insufficient data), At risk, Churned, Expansion (overlaps)
+ *   - 7 interactive portfolio buckets: Total, Healthy, Needs attention
+ *     (including Insufficient data), At risk, Paused (Stripe subscription
+ *     paused), Churned (canceled/removed subscription or transactional with
+ *     90+ days since last case), Expansion (overlaps)
  *   - Composite 0-100 account health score with explicit "Insufficient" state
  *     when fewer than 2 scoring factors are available (missing factors are
  *     never scored as zero)
@@ -25,7 +27,7 @@ import { stateCentroidFallback } from "@/lib/us-geo";
 
 export type CsPeriodId = "this_month" | "30d" | "90d" | "6m";
 
-export type CsHealthBucket = "healthy" | "attention" | "risk" | "churned" | "insufficient";
+export type CsHealthBucket = "healthy" | "attention" | "risk" | "paused" | "churned" | "insufficient";
 
 export interface CsPeriodMetrics {
   cases: number;
@@ -73,7 +75,10 @@ export interface CsAccount {
   planKey: string;
   mrr: number;
   paying: boolean;
+  paused: boolean;
+  pauseResumesAt: string | null;
   churned: boolean;
+  churnReason: string | null;
   cancelPending: boolean;
   pastDue: boolean;
   renewalDate: string | null;
@@ -256,8 +261,56 @@ export function computeOnboarding(args: {
 
 const clamp = (n: number, lo: number, hi: number) => Math.max(lo, Math.min(hi, n));
 
+export const TRANSACTIONAL_CHURN_DAYS = 90;
+
+export function classifyAccountLifecycle(args: {
+  hasLiveSub: boolean;
+  liveSubPaused: boolean;
+  hsFlatActive: boolean;
+  hasCanceledOrEndedSub: boolean;
+  hadPreviousSubscription: boolean;
+  hsFlatCanceled: boolean;
+  explicitChurned: boolean;
+  daysSinceLastCase: number | null;
+  ageDays: number;
+}): { paused: boolean; churned: boolean; churnReason: string | null } {
+  const hasActiveSubscription = args.hasLiveSub || args.hsFlatActive;
+  if (args.hasLiveSub && args.liveSubPaused) {
+    return { paused: true, churned: false, churnReason: null };
+  }
+  if (!hasActiveSubscription) {
+    if (args.hasCanceledOrEndedSub || args.hsFlatCanceled) {
+      return { paused: false, churned: true, churnReason: "Subscription canceled in Stripe / HubSpot." };
+    }
+    if (args.hadPreviousSubscription) {
+      return { paused: false, churned: true, churnReason: "Subscription removed or no longer active." };
+    }
+    if (args.explicitChurned) {
+      return { paused: false, churned: true, churnReason: "Marked churned on account record." };
+    }
+    if (args.daysSinceLastCase != null && args.daysSinceLastCase >= TRANSACTIONAL_CHURN_DAYS) {
+      return {
+        paused: false,
+        churned: true,
+        churnReason: `Transactional firm with no case submitted in ${args.daysSinceLastCase} days (90d+ threshold).`,
+      };
+    }
+    if (args.daysSinceLastCase == null && args.ageDays >= TRANSACTIONAL_CHURN_DAYS) {
+      return {
+        paused: false,
+        churned: true,
+        churnReason: `Transactional firm with no cases submitted ${args.ageDays} days after joining (90d+ threshold).`,
+      };
+    }
+  }
+  return { paused: false, churned: false, churnReason: null };
+}
+
 export function computeAccountHealth(args: {
   churned: boolean;
+  churnReason?: string | null;
+  paused?: boolean;
+  pauseResumesAt?: string | null;
   cancelPending: boolean;
   pastDue: boolean;
   daysSinceLastCase: number | null;
@@ -279,7 +332,31 @@ export function computeAccountHealth(args: {
     return {
       score: 0,
       bucket: "churned",
-      factors: [{ key: "status", label: "Subscription status", weight: 100, score: 0, missing: false, note: "Account subscription is canceled / churned." }],
+      factors: [{
+        key: "status",
+        label: "Account status",
+        weight: 100,
+        score: 0,
+        missing: false,
+        note: args.churnReason ?? "Account subscription is canceled / churned.",
+      }],
+    };
+  }
+  if (args.paused) {
+    const resumeNote = args.pauseResumesAt
+      ? ` Scheduled to resume ${args.pauseResumesAt.slice(0, 10)}.`
+      : "";
+    return {
+      score: null,
+      bucket: "paused",
+      factors: [{
+        key: "status",
+        label: "Subscription status",
+        weight: 100,
+        score: null,
+        missing: false,
+        note: `Stripe subscription payment collection is paused.${resumeNote}`,
+      }],
     };
   }
 
@@ -424,6 +501,7 @@ export function computeAccountHealth(args: {
 
 export function detectExpansion(args: {
   churned: boolean;
+  paused?: boolean;
   cancelPending: boolean;
   paying?: boolean;
   cycleCases: number;
@@ -432,7 +510,7 @@ export function detectExpansion(args: {
   casesPrev30d: number;
   estimatedMonthlyCases: number | null;
 }): { expansion: boolean; reason: string | null } {
-  if (args.churned || args.cancelPending) return { expansion: false, reason: null };
+  if (args.churned || args.paused || args.cancelPending) return { expansion: false, reason: null };
   if (args.allowance != null && args.allowance > 0) {
     if (args.cycleCases > args.allowance) {
       return { expansion: true, reason: `Exceeded plan allowance (${args.cycleCases}/${args.allowance} cases this cycle)` };
@@ -449,6 +527,8 @@ export function detectExpansion(args: {
 
 export function computePriority(args: {
   churned: boolean;
+  paused?: boolean;
+  pauseResumesAt?: string | null;
   healthBucket: CsHealthBucket;
   healthScore: number | null;
   cancelPending: boolean;
@@ -471,13 +551,28 @@ export function computePriority(args: {
   expansionReason: string | null;
 }): { score: number; code: string; why: string; action: string; due: string | null } {
   if (args.churned) {
-    return { score: 0, code: "churned", why: "Canceled account.", action: "Review churn reason.", due: null };
+    return { score: 0, code: "churned", why: "Churned account.", action: "Review churn reason.", due: null };
+  }
+  const contact = args.primaryContactName ?? "the firm";
+  if (args.paused) {
+    const resumeDate = args.pauseResumesAt?.slice(0, 10) ?? null;
+    const action = args.openTask?.title || args.nextCsAction ||
+      (resumeDate
+        ? `Check in with ${contact} ahead of resume on ${resumeDate}.`
+        : `Check in with ${contact} on resuming the paused subscription.`);
+    const due = args.openTask?.dueAt || args.nextCsActionDue || args.pauseResumesAt || null;
+    return {
+      score: args.openTask?.overdue ? 32 : 18,
+      code: "paused",
+      why: resumeDate ? `Subscription paused (resumes ${resumeDate}).` : "Stripe subscription is paused.",
+      action,
+      due,
+    };
   }
 
   let score = 0;
   let code: string = args.healthBucket;
   let why = "";
-  const contact = args.primaryContactName ?? "the firm";
 
   if (args.cancelPending) {
     score += 90;
@@ -621,6 +716,9 @@ interface SubRow {
   billed_cents: number | null;
   interval: string | null;
   status: string | null;
+  is_paused?: boolean | null;
+  pause_behavior?: string | null;
+  pause_resumes_at?: string | null;
   is_internal: boolean;
   started_at: string | null;
   cancelled_at: string | null;
@@ -678,7 +776,9 @@ const CONSUMER_EMAIL_DOMAINS = new Set([
   "silentwitness.ai", "das.es",
 ]);
 
-const LIVE_SUB_STATUSES = new Set(["active", "trialing", "past_due"]);
+const LIVE_SUB_STATUSES = new Set(["active", "trialing", "past_due", "paused"]);
+const isSubPaused = (s: SubRow): boolean =>
+  s.status === "paused" || (s.status !== "canceled" && Boolean(s.is_paused));
 const TOUCH_KINDS = new Set(["call", "email", "meeting", "communication"]);
 
 function daysBetweenMs(aMs: number, bMs: number): number {
@@ -907,12 +1007,17 @@ export async function csPortfolio(now = new Date()): Promise<CsPortfolioData> {
     const coContacts = contactsByCo.get(c.hubspot_id) ?? [];
     const coSubs = subsByCo.get(c.hubspot_id) ?? [];
 
-    // Choose live Stripe sub renewing soonest, else latest canceled sub
+    // Choose active unpaused Stripe sub renewing soonest, else paused live sub, else latest canceled/ended sub
     const liveSub = coSubs
       .filter((s) => LIVE_SUB_STATUSES.has(s.status ?? ""))
-      .sort((a, b) => (a.current_period_end ?? "9999").localeCompare(b.current_period_end ?? "9999"))[0] ?? null;
+      .sort((a, b) =>
+        Number(isSubPaused(a)) - Number(isSubPaused(b)) ||
+        (a.current_period_end ?? "9999").localeCompare(b.current_period_end ?? "9999"),
+      )[0] ?? null;
     const canceledSub = !liveSub
-      ? coSubs.filter((s) => s.status === "canceled").sort((a, b) => (b.cancelled_at ?? "").localeCompare(a.cancelled_at ?? ""))[0] ?? null
+      ? coSubs
+          .filter((s) => s.status === "canceled" || !LIVE_SUB_STATUSES.has(s.status ?? ""))
+          .sort((a, b) => (b.cancelled_at ?? "").localeCompare(a.cancelled_at ?? ""))[0] ?? null
       : null;
 
     // HubSpot flat-plan fallback (e.g., Chudacoff)
@@ -930,10 +1035,6 @@ export async function csPortfolio(now = new Date()): Promise<CsPortfolioData> {
 
     const mrr = liveSub ? monthlyPrice(liveSub) : hsFlatActive ? hsFlatAmt! : 0;
     const paying = Boolean(liveSub || hsFlatActive || coCases.length > 0);
-    const churned = !liveSub && !hsFlatActive && (
-      Boolean(canceledSub) || hsFlatCanceled || c.account_health === "churned" ||
-      String(props.sw_customer_status ?? "").toLowerCase() === "churned"
-    );
     const cancelPending = Boolean(liveSub?.cancel_at_period_end);
     const pastDue = liveSub?.status === "past_due";
 
@@ -1041,8 +1142,27 @@ export async function csPortfolio(now = new Date()): Promise<CsPortfolioData> {
       expertReviewCompleted: expertCompleted,
     });
 
+    const lifecycle = classifyAccountLifecycle({
+      hasLiveSub: Boolean(liveSub),
+      liveSubPaused: Boolean(liveSub && isSubPaused(liveSub)),
+      hsFlatActive,
+      hasCanceledOrEndedSub: Boolean(canceledSub),
+      hadPreviousSubscription: Boolean(c.subscribed_at || c.billing_type === "subscription"),
+      hsFlatCanceled,
+      explicitChurned:
+        c.account_health === "churned" ||
+        String(props.sw_customer_status ?? "").toLowerCase() === "churned",
+      daysSinceLastCase,
+      ageDays,
+    });
+    const { paused, churned, churnReason } = lifecycle;
+    const pauseResumesAt = paused ? (liveSub?.pause_resumes_at ?? null) : null;
+
     const health = computeAccountHealth({
       churned,
+      churnReason,
+      paused,
+      pauseResumesAt,
       cancelPending,
       pastDue,
       daysSinceLastCase,
@@ -1063,6 +1183,7 @@ export async function csPortfolio(now = new Date()): Promise<CsPortfolioData> {
 
     const exp = detectExpansion({
       churned,
+      paused,
       cancelPending,
       paying,
       cycleCases,
@@ -1081,6 +1202,8 @@ export async function csPortfolio(now = new Date()): Promise<CsPortfolioData> {
 
     const pri = computePriority({
       churned,
+      paused,
+      pauseResumesAt,
       healthBucket: health.bucket,
       healthScore: health.score,
       cancelPending,
@@ -1138,11 +1261,16 @@ export async function csPortfolio(now = new Date()): Promise<CsPortfolioData> {
       lng,
       geoPrecision,
       cms,
-      planName: liveSub?.plan_name ?? (hsFlatActive ? "Flat plan" : canceledSub?.plan_name ? `${canceledSub.plan_name} (canceled)` : "Transactional"),
+      planName: liveSub?.plan_name
+        ? (paused ? `${liveSub.plan_name} (paused)` : liveSub.plan_name)
+        : (hsFlatActive ? "Flat plan" : canceledSub?.plan_name ? `${canceledSub.plan_name} (canceled)` : "Transactional"),
       planKey: plan.key,
       mrr,
       paying,
+      paused,
+      pauseResumesAt,
       churned,
+      churnReason,
       cancelPending,
       pastDue,
       renewalDate,

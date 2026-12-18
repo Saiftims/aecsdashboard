@@ -30,7 +30,7 @@ import type {
   CsPortfolioData,
 } from "@/lib/cs-portfolio";
 
-type KpiFilter = "total" | "healthy" | "attention" | "risk" | "churned" | "expansion";
+type KpiFilter = "total" | "healthy" | "attention" | "risk" | "paused" | "churned" | "expansion";
 type ViewMode = "table" | "map" | "cards";
 type SortCol = "firm" | "owner" | "health" | "onboarding" | "usage" | "adoption" | "wallet" | "last" | "next";
 type ColKey = SortCol;
@@ -67,6 +67,7 @@ const HEALTH_META: Record<CsHealthBucket, { label: string; tone: BadgeTone }> = 
   healthy: { label: "Healthy", tone: "green" },
   attention: { label: "Needs attention", tone: "yellow" },
   risk: { label: "At risk", tone: "red" },
+  paused: { label: "Paused", tone: "violet" },
   churned: { label: "Churned", tone: "red" },
   insufficient: { label: "Insufficient", tone: "default" },
 };
@@ -102,7 +103,14 @@ function MiniBar({ pct, over = false, className }: { pct: number; over?: boolean
 }
 
 function healthTooltip(a: CsAccount): string {
-  if (a.healthBucket === "churned") return "Canceled / churned account.";
+  if (a.healthBucket === "churned") {
+    return a.churnReason ?? "Canceled subscription or transactional account inactive 90+ days.";
+  }
+  if (a.healthBucket === "paused") {
+    return a.pauseResumesAt
+      ? `Stripe subscription payment collection is paused (resumes ${fmtShortDate(a.pauseResumesAt)}).`
+      : "Stripe subscription payment collection is paused.";
+  }
   if (a.healthScore == null) {
     return "Not enough reliable inputs to score this account. Missing factors are never treated as zero.";
   }
@@ -152,9 +160,17 @@ function matchKpi(a: CsAccount, kpi: KpiFilter): boolean {
   if (kpi === "healthy") return a.healthBucket === "healthy";
   if (kpi === "attention") return a.healthBucket === "attention" || a.healthBucket === "insufficient";
   if (kpi === "risk") return a.healthBucket === "risk";
+  if (kpi === "paused") return a.healthBucket === "paused";
   if (kpi === "churned") return a.healthBucket === "churned";
   if (kpi === "expansion") return a.expansion;
   return true;
+}
+
+function healthSortRank(a: CsAccount): number {
+  if (a.healthBucket === "churned") return -3;
+  if (a.healthBucket === "paused") return -2;
+  if (a.healthScore == null) return -1;
+  return a.healthScore;
 }
 
 export function CsWorkspace({ data }: { data: CsPortfolioData }) {
@@ -257,18 +273,19 @@ export function CsWorkspace({ data }: { data: CsPortfolioData }) {
     });
   }, [data.accounts, owner, territory, segment, plan, cms, onboard, renewDays, expandOnly, query]);
 
-  // 6 KPI counts over the base book
+  // 7 KPI counts over the base book
   const kpiCounts = useMemo(() => {
-    let healthy = 0, attention = 0, unscored = 0, risk = 0, churned = 0, expansion = 0;
+    let healthy = 0, attention = 0, unscored = 0, risk = 0, paused = 0, churned = 0, expansion = 0;
     for (const a of kpiBook) {
       if (a.healthBucket === "healthy") healthy += 1;
       else if (a.healthBucket === "attention") attention += 1;
       else if (a.healthBucket === "insufficient") { attention += 1; unscored += 1; }
       else if (a.healthBucket === "risk") risk += 1;
+      else if (a.healthBucket === "paused") paused += 1;
       else if (a.healthBucket === "churned") churned += 1;
       if (a.expansion) expansion += 1;
     }
-    return { total: kpiBook.length, healthy, attention, unscored, risk, churned, expansion };
+    return { total: kpiBook.length, healthy, attention, unscored, risk, paused, churned, expansion };
   }, [kpiBook]);
 
   // Top 5 Today's priorities (diverse primary signal first, then backfill)
@@ -301,7 +318,7 @@ export function CsWorkspace({ data }: { data: CsPortfolioData }) {
       switch (sortCol) {
         case "firm": return a.firm.localeCompare(b.firm) * dir;
         case "owner": return a.ownerName.localeCompare(b.ownerName) * dir;
-        case "health": return ((a.healthScore ?? -1) - (b.healthScore ?? -1)) * dir;
+        case "health": return (healthSortRank(a) - healthSortRank(b)) * dir;
         case "onboarding": return (a.onboardingPct - b.onboardingPct) * dir;
         case "usage": {
           const av = a.periods[period].cases;
@@ -340,9 +357,10 @@ export function CsWorkspace({ data }: { data: CsPortfolioData }) {
     kpi === "healthy" ? "Healthy"
       : kpi === "attention" ? "Needs attention"
         : kpi === "risk" ? "At risk"
-          : kpi === "churned" ? "Churned"
-            : kpi === "expansion" ? "Expansion"
-              : null;
+          : kpi === "paused" ? "Paused"
+            : kpi === "churned" ? "Churned"
+              : kpi === "expansion" ? "Expansion"
+                : null;
   const ownerNameSel = owner !== "all" ? data.owners.find((o) => o.id === owner)?.name ?? owner : null;
   const badgeParts = [
     "Customer success",
@@ -375,9 +393,10 @@ export function CsWorkspace({ data }: { data: CsPortfolioData }) {
       healthy: kpiCounts.healthy,
       needsAttention: kpiCounts.attention,
       atRisk: kpiCounts.risk,
+      paused: kpiCounts.paused,
       churned: kpiCounts.churned,
       expansion: kpiCounts.expansion,
-      visibleMrrUsd: Math.round(rows.filter((a) => !a.churned).reduce((s, a) => s + a.mrr, 0)),
+      visibleMrrUsd: Math.round(rows.filter((a) => !a.churned && !a.paused).reduce((s, a) => s + a.mrr, 0)),
     },
     topPriorities: priorities.map((a) => ({
       companyId: a.companyId,
@@ -475,7 +494,7 @@ export function CsWorkspace({ data }: { data: CsPortfolioData }) {
   const periodLabel = PERIOD_OPTIONS.find((p) => p.id === period)?.label ?? "This month";
 
   const kpiItems: { id: KpiFilter; label: string; value: number; tone?: string; tip: string }[] = [
-    { id: "total", label: "Total accounts", value: kpiCounts.total, tip: "Healthy, needs attention, at risk, and churned add up to this count." },
+    { id: "total", label: "Total accounts", value: kpiCounts.total, tip: "Healthy, needs attention, at risk, paused, and churned add up to this count." },
     { id: "healthy", label: "Healthy", value: kpiCounts.healthy, tone: "text-emerald-600 dark:text-emerald-400", tip: "Accounts with a composite health score of 70 or above." },
     {
       id: "attention",
@@ -487,7 +506,8 @@ export function CsWorkspace({ data }: { data: CsPortfolioData }) {
         : "Accounts with health score 45–69 or insufficient data.",
     },
     { id: "risk", label: "At risk", value: kpiCounts.risk, tone: "text-red-600 dark:text-red-400", tip: "Accounts with health score below 45, past-due billing, or pending cancellation." },
-    { id: "churned", label: "Churned", value: kpiCounts.churned, tone: "text-red-600 dark:text-red-400", tip: "Canceled subscriptions or churned accounts." },
+    { id: "paused", label: "Paused", value: kpiCounts.paused, tone: "text-violet-600 dark:text-violet-400", tip: "Accounts whose Stripe subscription payment collection is paused." },
+    { id: "churned", label: "Churned", value: kpiCounts.churned, tone: "text-red-600 dark:text-red-400", tip: "Removed or canceled subscriptions, or transactional firms with no case submitted in 90+ days." },
     { id: "expansion", label: "Expansion", value: kpiCounts.expansion, tone: "text-emerald-600 dark:text-emerald-400", tip: "Accounts exceeding or nearing plan allowance with volume headroom. Overlaps the health counts." },
   ];
 
@@ -615,6 +635,7 @@ export function CsWorkspace({ data }: { data: CsPortfolioData }) {
                     <option value="healthy">Healthy</option>
                     <option value="attention">Needs attention</option>
                     <option value="risk">At risk</option>
+                    <option value="paused">Paused</option>
                     <option value="churned">Churned</option>
                   </select>
 
@@ -652,7 +673,7 @@ export function CsWorkspace({ data }: { data: CsPortfolioData }) {
       </div>
 
       {/* 6 Interactive KPI tiles */}
-      <div className="grid grid-cols-2 gap-2.5 md:grid-cols-3 lg:grid-cols-6">
+      <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-4 lg:grid-cols-7">
         {kpiItems.map((item) => {
           const active = kpi === item.id;
           return (

@@ -72,6 +72,10 @@ export interface StripeSubscription {
   created?: number | null;
   canceled_at?: number | null;
   cancel_at_period_end?: boolean | null;
+  pause_collection?: {
+    behavior?: string | null;
+    resumes_at?: number | null;
+  } | null;
   /** Absent on newer API versions, where the period lives on each item. */
   current_period_start?: number | null;
   current_period_end?: number | null;

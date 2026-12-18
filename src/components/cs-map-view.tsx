@@ -55,6 +55,7 @@ function healthColor(bucket: CsHealthBucket): string {
   if (bucket === "healthy") return "#12a05e";
   if (bucket === "attention" || bucket === "insufficient") return "#ca8a04";
   if (bucket === "risk") return "#d92d20";
+  if (bucket === "paused") return "#7c3aed";
   return "#5e6780";
 }
 
@@ -62,6 +63,7 @@ function healthTone(bucket: CsHealthBucket): BadgeTone {
   if (bucket === "healthy") return "green";
   if (bucket === "attention" || bucket === "insufficient") return "yellow";
   if (bucket === "risk") return "red";
+  if (bucket === "paused") return "violet";
   return "default";
 }
 
@@ -70,6 +72,7 @@ function healthLabel(bucket: CsHealthBucket): string {
   if (bucket === "attention") return "Needs attention";
   if (bucket === "insufficient") return "Insufficient";
   if (bucket === "risk") return "At risk";
+  if (bucket === "paused") return "Paused";
   return "Churned";
 }
 
@@ -716,6 +719,7 @@ export default function CsMapView({ accounts }: { accounts: CsAccount[] }) {
               <span className="inline-flex items-center gap-1"><span className="h-2.5 w-2.5 rounded-full bg-[#12a05e]" /> Healthy</span>
               <span className="inline-flex items-center gap-1"><span className="h-2.5 w-2.5 rounded-full bg-[#ca8a04]" /> Attention</span>
               <span className="inline-flex items-center gap-1"><span className="h-2.5 w-2.5 rounded-full bg-[#d92d20]" /> At risk</span>
+              <span className="inline-flex items-center gap-1"><span className="h-2.5 w-2.5 rounded-full bg-[#7c3aed]" /> Paused</span>
               <span className="inline-flex items-center gap-1"><span className="h-2.5 w-2.5 rounded-full bg-[#2563eb]" /> Selected</span>
             </div>
 

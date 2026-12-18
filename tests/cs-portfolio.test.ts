@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
+  classifyAccountLifecycle,
   computeAccountHealth,
   computeOnboarding,
   computePriority,
@@ -88,6 +89,14 @@ describe("computeAccountHealth", () => {
     expect(res.score).toBe(0);
   });
 
+  it("marks paused Stripe subscriptions as paused (between at risk and churned)", () => {
+    const res = computeAccountHealth({ ...base, paused: true, pauseResumesAt: "2027-02-01T00:00:00Z" });
+    expect(res.bucket).toBe("paused");
+    expect(res.score).toBeNull();
+    expect(res.factors[0].note).toContain("paused");
+    expect(res.factors[0].note).toContain("2027-02-01");
+  });
+
   it("returns insufficient (null score) instead of scoring missing factors as zero", () => {
     const res = computeAccountHealth({
       ...base,
@@ -136,6 +145,11 @@ describe("detectExpansion & computePriority", () => {
       churned: false, cancelPending: true, cycleCases: 6, allowance: 5,
       cases30d: 6, casesPrev30d: 4, estimatedMonthlyCases: 20,
     }).expansion).toBe(false);
+
+    expect(detectExpansion({
+      churned: false, paused: true, cancelPending: false, cycleCases: 6, allowance: 5,
+      cases30d: 6, casesPrev30d: 4, estimatedMonthlyCases: 20,
+    }).expansion).toBe(false);
   });
 
   it("ranks pending cancellations and imminent unused-allowance renewals at the top", () => {
@@ -155,5 +169,46 @@ describe("detectExpansion & computePriority", () => {
     });
     expect(cancel.score).toBeGreaterThan(healthy.score);
     expect(cancel.action).toContain("Jane Doe");
+  });
+
+  it("classifies paused Stripe subscriptions and churned accounts (canceled/removed sub or 90d+ transactional inactivity)", () => {
+    const baseLife = {
+      hasLiveSub: false,
+      liveSubPaused: false,
+      hsFlatActive: false,
+      hasCanceledOrEndedSub: false,
+      hadPreviousSubscription: false,
+      hsFlatCanceled: false,
+      explicitChurned: false,
+      daysSinceLastCase: 10,
+      ageDays: 120,
+    };
+
+    // Stripe subscription paused -> paused (not churned)
+    expect(classifyAccountLifecycle({ ...baseLife, hasLiveSub: true, liveSubPaused: true, daysSinceLastCase: 150 }))
+      .toEqual({ paused: true, churned: false, churnReason: null });
+
+    // Canceled subscription -> churned
+    expect(classifyAccountLifecycle({ ...baseLife, hasCanceledOrEndedSub: true }).churned).toBe(true);
+
+    // Removed subscription (subscribed_at on file, no live sub now) -> churned
+    expect(classifyAccountLifecycle({ ...baseLife, hadPreviousSubscription: true }).churned).toBe(true);
+
+    // Transactional with 89d since last case -> NOT churned
+    expect(classifyAccountLifecycle({ ...baseLife, daysSinceLastCase: 89 })).toEqual({ paused: false, churned: false, churnReason: null });
+
+    // Transactional with 90d since last case -> churned
+    const tx90 = classifyAccountLifecycle({ ...baseLife, daysSinceLastCase: 90 });
+    expect(tx90.churned).toBe(true);
+    expect(tx90.churnReason).toContain("90 days");
+
+    // Transactional signed up 90+ days ago with 0 cases -> churned
+    expect(classifyAccountLifecycle({ ...baseLife, daysSinceLastCase: null, ageDays: 95 }).churned).toBe(true);
+
+    // Newly signed-up transactional firm (<90d, 0 cases) -> NOT churned
+    expect(classifyAccountLifecycle({ ...baseLife, daysSinceLastCase: null, ageDays: 30 }).churned).toBe(false);
+
+    // Active unpaused subscriber inactive 120d -> NOT churned (at risk instead)
+    expect(classifyAccountLifecycle({ ...baseLife, hasLiveSub: true, daysSinceLastCase: 120 })).toEqual({ paused: false, churned: false, churnReason: null });
   });
 });
