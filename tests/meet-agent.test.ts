@@ -5,6 +5,7 @@ import {
   buildOpenAiLiveSessionPayload,
   buildRecallBotPayload,
   buildRecallVideoWsUrl,
+  buildRelayLatestUrl,
   buildViewerVideoWsUrl,
   createMeetAgentToken,
   normalizeMeetingUrl,
@@ -77,6 +78,9 @@ describe("payload builders", () => {
     expect(buildViewerVideoWsUrl("wss://sw-meet-relay.fly.dev", "room123", "sec")).toBe(
       "wss://sw-meet-relay.fly.dev/viewer/?room=room123&token=sec",
     );
+    expect(buildRelayLatestUrl("wss://sw-meet-relay.fly.dev/", "room123", "sec")).toBe(
+      "https://sw-meet-relay.fly.dev/latest?room=room123&token=sec",
+    );
 
     const payload = buildRecallBotPayload({
       meetingUrl: "https://meet.google.com/abc-defg-hij",
@@ -89,8 +93,9 @@ describe("payload builders", () => {
       kind: "webpage",
       config: { url: "https://gtm-dashboard-fawn.vercel.app/meet-agent?token=tok" },
     });
+    expect(payload.recording_config?.video_mixed_mp4).toBeNull();
     expect(payload.recording_config?.video_mixed_layout).toBe("gallery_view_v2");
-    expect(payload.recording_config?.realtime_endpoints[0]?.url).toBe(videoWsUrl);
+    expect(payload.recording_config?.realtime_endpoints?.[0]?.url).toBe(videoWsUrl);
   });
 
   it("supports optional web_gpu variant and audio-only mode", () => {
@@ -102,7 +107,7 @@ describe("payload builders", () => {
       variant: "web_gpu",
     });
     expect(payload.variant.google_meet).toBe("web_gpu");
-    expect(payload.recording_config).toBeUndefined();
+    expect(payload.recording_config).toEqual({ video_mixed_mp4: null });
   });
 
   it("builds an OpenAI gpt-live-1.2 WebRTC session payload with client delegation", () => {

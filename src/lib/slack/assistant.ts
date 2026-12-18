@@ -37,6 +37,7 @@ import { loadSettings, monthlyTargetsFor } from "@/lib/settings";
 import { csPortfolio } from "@/lib/cs-portfolio";
 import { formatPageContextForPrompt, type WebPageContext } from "@/lib/chat-context";
 import { loadWeeklyDemosAndPulse } from "@/lib/meet-briefing";
+import { buildRelayLatestUrl } from "@/lib/meet-agent";
 
 function monthKeyFromIndex(idx: number): string {
   const y = Math.floor(idx / 12);
@@ -59,6 +60,7 @@ export interface AssistantInput {
   askerEmail?: string | null;
   channel?: "slack" | "web" | "voice";
   pageContext?: WebPageContext | null;
+  videoRoom?: string | null;
 }
 
 export interface AssistantResult {
@@ -1602,11 +1604,79 @@ ${formatGuidance}
 - Never claim you modified HubSpot/Stripe/Slack records — you are read-only for CRM data. Never output API keys or secrets.`;
 }
 
+const INSPECT_SCREEN_TOOL = {
+  name: "inspect_meeting_screen",
+  description: "Inspect the LIVE camera or screen share currently visible in this Google Meet call. ALWAYS call this tool whenever the speaker asks what is on their screen, what you see on camera, asks you to read a chart/slide/number/firm name they are showing, or says 'look at this'. Returns the live PNG image directly so you can read it and cross-reference it with CRM/GTM tools if needed.",
+  input_schema: {
+    type: "object",
+    properties: {},
+  },
+};
+
+type ToolResultContent =
+  | string
+  | Array<
+      | { type: "text"; text: string }
+      | { type: "image"; source: { type: "base64"; media_type: "image/png"; data: string } }
+    >;
+
 type ContentBlock =
   | { type: "text"; text: string }
   | { type: "tool_use"; id: string; name: string; input: Record<string, unknown> }
-  | { type: "tool_result"; tool_use_id: string; content: string }
+  | { type: "tool_result"; tool_use_id: string; content: ToolResultContent }
   | { type: string; [k: string]: unknown };
+
+async function fetchMeetingScreenToolResult(videoRoom: string | null | undefined): Promise<ToolResultContent> {
+  const relayUrl = env.meetVideoRelayUrl();
+  const relaySecret = env.meetVideoRelaySecret();
+  if (!videoRoom || !relayUrl || !relaySecret) {
+    return JSON.stringify({ active: false, note: "Live meeting vision is not enabled for this call." });
+  }
+  try {
+    const res = await fetch(buildRelayLatestUrl(relayUrl, videoRoom, relaySecret), {
+      method: "GET",
+      signal: AbortSignal.timeout(5000),
+    });
+    if (!res.ok) {
+      return JSON.stringify({ active: false, note: `Vision relay returned HTTP ${res.status}.` });
+    }
+    const data = (await res.json()) as {
+      ok?: boolean;
+      active?: boolean;
+      kind?: string | null;
+      participant?: string | null;
+      ageMs?: number | null;
+      png?: string | null;
+    };
+    if (!data.active || !data.png) {
+      return JSON.stringify({
+        active: false,
+        note: "No active camera or screen share is visible in the meeting right now.",
+      });
+    }
+    const ageSec = typeof data.ageMs === "number" ? Math.round(data.ageMs / 1000) : 0;
+    const label = data.kind === "screenshare" ? "screen share" : "camera";
+    return [
+      {
+        type: "text",
+        text: `Live Google Meet ${label} from ${data.participant || "a participant"} (captured ${ageSec}s ago). Inspect this image carefully to answer the user's question, and call CRM/GTM tools if they ask about a firm or metric shown on screen.`,
+      },
+      {
+        type: "image",
+        source: {
+          type: "base64",
+          media_type: "image/png",
+          data: data.png,
+        },
+      },
+    ];
+  } catch (err) {
+    return JSON.stringify({
+      active: false,
+      note: `Could not reach live vision buffer: ${err instanceof Error ? err.message : String(err)}`,
+    });
+  }
+}
 
 export async function runSlackAssistant(input: AssistantInput): Promise<AssistantResult> {
   const key = env.anthropicApiKey();
@@ -1631,13 +1701,14 @@ export async function runSlackAssistant(input: AssistantInput): Promise<Assistan
   const isVoice = input.channel === "voice";
   const modelId = isVoice ? "claude-haiku-4-5-20251001" : env.anthropicModel();
   const maxRounds = isVoice ? 4 : MAX_TOOL_ROUNDS;
+  const activeTools = isVoice && input.videoRoom ? [INSPECT_SCREEN_TOOL, ...TOOLS] : TOOLS;
 
   for (let round = 1; round <= maxRounds; round++) {
     const bodyPayload: Record<string, unknown> = {
       model: modelId,
       max_tokens: isVoice ? 1600 : 10000,
       system: assistantSystemPrompt(input.channel ?? "slack", input.pageContext),
-      tools: TOOLS,
+      tools: activeTools,
       messages,
     };
     if (!isVoice) {
@@ -1690,6 +1761,14 @@ export async function runSlackAssistant(input: AssistantInput): Promise<Assistan
     const toolResults = await Promise.all(
       clientToolUses.map(async (tu) => {
         toolsUsed.push(tu.name);
+        if (tu.name === "inspect_meeting_screen") {
+          const content = await fetchMeetingScreenToolResult(input.videoRoom);
+          return {
+            type: "tool_result" as const,
+            tool_use_id: tu.id,
+            content,
+          };
+        }
         const result = await runTool(tu.name, tu.input ?? {}, input.askerEmail);
         // Keep tool payload bounded so large dossiers never blow context.
         const serialized = JSON.stringify(result).slice(0, 28_000);

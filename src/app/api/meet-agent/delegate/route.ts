@@ -59,6 +59,7 @@ export async function POST(req: NextRequest) {
       history,
       askerName: "Meeting Participant",
       askerEmail: payload.askerEmail || DEFAULT_MEET_ASKER_EMAIL,
+      videoRoom: payload.videoRoom ?? null,
     });
 
     const { commentary, background } = sanitizeCommentaryForSpeech(result.reply);

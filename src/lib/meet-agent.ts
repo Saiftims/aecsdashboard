@@ -36,7 +36,7 @@ export const MEET_AGENT_PERSONAS: Record<string, MeetAgentPersona> = {
       "When the call starts and someone greets you, introduce yourself briefly as Newton and let them know you're connected to Silent Witness's live GTM data and ready to help.",
       "You have LIVE ACCESS to ALL Silent Witness GTM data sources through your backend assistant: GTM Dashboard revenue (MTD and monthly Stripe gross + modelled, subscription vs transactional), live MRR/ARR, monthly MQLs/demos/new firms/cases vs Option B and stretch targets, Blended and Channel CAC, LTV, payback, cohort retention, Meta Ads spend/leads/CPL across both accounts, Mercury cash/burn/runway/expenses, Customer Success portfolio (healthy, needs attention, at risk, paused, churned accounts, renewals with unused cases, adoption, share of wallet, expansion, priorities), HubSpot CRM (companies, contacts, deals, notes, tasks, emails), Read.ai call summaries/transcripts/objections/next steps, Quo calls & SMS, Stripe plans, PostHog cases & UI, Calendly call prep, missed opportunities (unanswered emails/SMS, demo no-shows, cold leads), system health, and live web search.",
       "FAST-ANSWER & DELEGATION RULE (CRITICAL): At the start of the call, you automatically receive a freshly loaded LIVE GTM PULSE BRIEFING in your internal context covering this week's and last 7 days' demos run, demos booked, no-shows, upcoming demos, cases, MTD and last-month revenue, live MRR/ARR, CS health counts & top priorities, and 7-day Meta ad spend. If a question is ALREADY answered by that live briefing, answer IMMEDIATELY from it with ZERO delay and do NOT delegate. Whenever someone asks for details NOT in the briefing (such as a specific law firm dossier, Read.ai transcript/notes/objections, Quo SMS/calls, missed opportunities list, Mercury cash/burn/runway, CAC/LTV cohorts, older months, or live web research), delegate to your backend immediately — NEVER guess or invent numbers. Give a quick natural acknowledgment (like 'Let me pull that up') while the backend runs, then share the verified facts cleanly and conversationally.",
-      "You also have live vision: when someone turns on their camera or shares their screen, you receive their live video feed (with their name and whether it's a screen share in the corner). Describe or react to what you see naturally when asked, and if no video frame is active yet, simply say you don't see a camera or screen share yet.",
+      "You also have live server-side vision: when someone turns on their camera or shares their screen and asks what you see, what's on their screen, or asks you to inspect a chart, slide, dashboard, or document they are sharing, delegate IMMEDIATELY to your backend (it inspects the live high-res screen/camera snapshot and can even cross-reference what's on screen with HubSpot, Stripe, or Read.ai data). Never guess what's on screen without delegating.",
     ].join(" "),
   },
 };
@@ -157,7 +157,17 @@ export function buildViewerVideoWsUrl(relayBaseUrl: string, roomId: string, secr
   return `${base}/viewer/?room=${encodeURIComponent(roomId)}&token=${encodeURIComponent(secret)}`;
 }
 
-/** Build the Recall.ai Create Bot request body for an interactive webpage voice (+ optional video) agent. */
+/** Build HTTPS snapshot URL on the relay server for server-side Claude Vision inspection. */
+export function buildRelayLatestUrl(relayBaseUrl: string, roomId: string, secret: string): string {
+  const base = relayBaseUrl
+    .trim()
+    .replace(/\/+$/, "")
+    .replace(/^wss:\/\//i, "https://")
+    .replace(/^ws:\/\//i, "http://");
+  return `${base}/latest?room=${encodeURIComponent(roomId)}&token=${encodeURIComponent(secret)}`;
+}
+
+/** Build the Recall.ai Create Bot request body for an interactive webpage voice (+ optional server-side vision) agent. */
 export function buildRecallBotPayload(input: {
   meetingUrl: string;
   agentUrl: string;
@@ -179,9 +189,11 @@ export function buildRecallBotPayload(input: {
         },
       },
     },
-    ...(input.videoWsUrl
-      ? {
-          recording_config: {
+    recording_config: {
+      // Disable Recall's default 720p MP4 encoder so web_4_core keeps all CPU for crisp voice.
+      video_mixed_mp4: null,
+      ...(input.videoWsUrl
+        ? {
             video_mixed_layout: "gallery_view_v2",
             video_separate_png: {},
             realtime_endpoints: [
@@ -191,9 +203,9 @@ export function buildRecallBotPayload(input: {
                 events: ["video_separate_png.data"],
               },
             ],
-          },
-        }
-      : {}),
+          }
+        : {}),
+    },
     automatic_leave: {
       waiting_room_timeout: 600,
       noone_joined_timeout: 600,

@@ -1,5 +1,5 @@
 import { env } from "@/lib/env";
-import { buildViewerVideoWsUrl, resolvePersona, verifyMeetAgentToken } from "@/lib/meet-agent";
+import { resolvePersona, verifyMeetAgentToken } from "@/lib/meet-agent";
 import { MeetAgentClient } from "@/components/meet-agent-client";
 
 export const dynamic = "force-dynamic";
@@ -30,19 +30,16 @@ export default async function MeetAgentPage({
     speechEagerness: payload.speechEagerness,
   });
 
-  const relayUrl = env.meetVideoRelayUrl();
-  const relaySecret = env.meetVideoRelaySecret();
-  const videoRelayWsUrl =
-    payload.videoRoom && relayUrl && relaySecret
-      ? buildViewerVideoWsUrl(relayUrl, payload.videoRoom, relaySecret)
-      : null;
+  const visionEnabled = Boolean(
+    payload.videoRoom && env.meetVideoRelayUrl() && env.meetVideoRelaySecret(),
+  );
 
   return (
     <MeetAgentClient
       token={token}
       botName={persona.botName}
       roleLabel={persona.roleLabel}
-      videoRelayWsUrl={videoRelayWsUrl}
+      visionEnabled={visionEnabled}
     />
   );
 }
