@@ -2,12 +2,14 @@ import crypto from "crypto";
 import { NextRequest, NextResponse } from "next/server";
 import { cronUnauthorized, env } from "@/lib/env";
 import {
+  DEFAULT_MEET_ASKER_EMAIL,
   buildRecallVideoWsUrl,
   createMeetAgentToken,
   createRecallBot,
   getRecallBot,
   normalizeMeetingUrl,
   resolvePersona,
+  type RecallGoogleMeetVariant,
   type SpeechEagerness,
 } from "@/lib/meet-agent";
 
@@ -41,6 +43,8 @@ export async function POST(req: NextRequest) {
     voice?: string;
     speechEagerness?: SpeechEagerness;
     video?: boolean;
+    askerEmail?: string;
+    variant?: RecallGoogleMeetVariant;
   };
   try {
     body = await req.json();
@@ -68,6 +72,8 @@ export async function POST(req: NextRequest) {
   const videoRoom = videoEnabled ? crypto.randomBytes(12).toString("hex") : undefined;
   const videoWsUrl =
     videoEnabled && videoRoom ? buildRecallVideoWsUrl(relayUrl, videoRoom, relaySecret) : null;
+  const askerEmail = body.askerEmail?.trim() || DEFAULT_MEET_ASKER_EMAIL;
+  const variant: RecallGoogleMeetVariant = body.variant === "web_gpu" ? "web_gpu" : "web_4_core";
 
   const token = createMeetAgentToken(
     {
@@ -76,6 +82,7 @@ export async function POST(req: NextRequest) {
       voice: persona.voice,
       speechEagerness: persona.speechEagerness,
       videoRoom,
+      askerEmail,
     },
     signingSecret,
   );
@@ -91,6 +98,7 @@ export async function POST(req: NextRequest) {
       agentUrl,
       botName: persona.botName,
       videoWsUrl,
+      variant,
     });
     const latestStatus = bot.status_changes?.[bot.status_changes.length - 1]?.code ?? "joining";
     return NextResponse.json({
@@ -98,6 +106,7 @@ export async function POST(req: NextRequest) {
       botName: persona.botName,
       persona: persona.id,
       voice: persona.voice,
+      variant,
       videoEnabled,
       status: latestStatus,
       meetingUrl,

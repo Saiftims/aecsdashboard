@@ -56,7 +56,7 @@ export interface AssistantInput {
   history?: AssistantMessage[];
   askerName?: string | null;
   askerEmail?: string | null;
-  channel?: "slack" | "web";
+  channel?: "slack" | "web" | "voice";
   pageContext?: WebPageContext | null;
 }
 
@@ -1547,18 +1547,31 @@ async function runTool(
 // Autonomous multi-step Claude agent loop
 // ---------------------------------------------------------------------------
 export function assistantSystemPrompt(
-  channel: "slack" | "web" = "slack",
+  channel: "slack" | "web" | "voice" = "slack",
   pageContext?: WebPageContext | null,
 ): string {
   const isWeb = channel === "web";
+  const isVoice = channel === "voice";
   const pageBlock = isWeb ? formatPageContextForPrompt(pageContext) : "";
-  const formatGuidance = isWeb
-    ? `- Format replies cleanly in standard Markdown: use **bold** (double asterisks), short bullet lists (-), and clickable Markdown links. For firm pages on this dashboard use relative links like [Firm Name](/firms/<company_id>); for HubSpot or Read.ai links use full URLs like [Read.ai report](https://...). Keep answers tight, scannable, high-signal, and directly actionable inside a compact chat widget.
+  const formatGuidance = isVoice
+    ? `- You are the live backend brain for Newton, Silent Witness's real-time voice teammate inside a Google Meet call. Your reply will be spoken aloud by a voice model.
+- Output PLAIN SPOKEN TEXT ONLY: NO markdown (no **, *, #, backticks, or bullet symbols), NO raw URLs, NO tables, and NO visual formatting.
+- Keep answers concise, natural, and high-signal (typically 2 to 5 short sentences, strictly under 1,200 characters) with exact numbers, firm names, and dates phrased cleanly for speech.
+- The user's question comes from live speech-to-text transcripts, which may contain minor phonetic typos for law firms or tools (e.g. "Chudakoff" -> Chudacoff, "Perali" -> Peerali, "Megeredjian" -> Megeredchian, "File vine" -> Filevine, "Quo" -> Quo). Search fuzzily and verify against the live data before answering.
+- If a quick follow-up question refers to a firm or metric discussed earlier in the conversation history, carry that context forward.`
+    : isWeb
+      ? `- Format replies cleanly in standard Markdown: use **bold** (double asterisks), short bullet lists (-), and clickable Markdown links. For firm pages on this dashboard use relative links like [Firm Name](/firms/<company_id>); for HubSpot or Read.ai links use full URLs like [Read.ai report](https://...). Keep answers tight, scannable, high-signal, and directly actionable inside a compact chat widget.
 - You are embedded directly inside the Silent Witness GTM Dashboard. Use the CURRENT DASHBOARD PAGE CONTEXT below to understand what tab, filters, accounts, or specific firm the rep is looking at right now — never ask the rep to repeat which page or firm they are on if it's already in context.
 - When the rep is on Customer Success (/cs) and asks about accounts, health, renewals, quiet accounts, adoption, share of wallet, or priorities, use \`get_cs_portfolio\` (and \`get_firm_dossier\` / \`search_calls_and_questions\` for last meetings, transcripts, notes, emails, and objections).`
-    : `- Format replies cleanly for Slack mrkdwn: use *bold* (single asterisks, NOT **double**), bullet lists (•), and clickable Slack links (<url|label>). Keep answers tight, high-signal, and directly actionable.`;
+      : `- Format replies cleanly for Slack mrkdwn: use *bold* (single asterisks, NOT **double**), bullet lists (•), and clickable Slack links (<url|label>). Keep answers tight, high-signal, and directly actionable.`;
 
-  return `You are Silent Witness's internal AI GTM & Sales/CS Agent${isWeb ? " inside the GTM Dashboard" : " in Slack"}. You have direct access to the exact same calculation engine as the GTM Dashboard (https://gtm-dashboard-fawn.vercel.app), plus HubSpot CRM, Read.ai, Quo, Stripe, PostHog, Calendly, Meta Ads, Mercury Finance (for executives), and live web search.
+  const surfaceLabel = isVoice
+    ? " in a live Google Meet call"
+    : isWeb
+      ? " inside the GTM Dashboard"
+      : " in Slack";
+
+  return `You are Silent Witness's internal AI GTM & Sales/CS Agent${surfaceLabel}. You have direct access to the exact same calculation engine as the GTM Dashboard (https://gtm-dashboard-fawn.vercel.app), plus HubSpot CRM, Read.ai, Quo, Stripe, PostHog, Calendly, Meta Ads, Mercury Finance (for executives), and live web search.
 
 Context on Silent Witness:
 - AI motor vehicle accident (MVA) case analysis & biomechanics/reconstruction for personal-injury law firms.
@@ -1688,4 +1701,11 @@ export async function runDashboardAssistant(
   input: Omit<AssistantInput, "channel">,
 ): Promise<AssistantResult> {
   return runSlackAssistant({ ...input, channel: "web" });
+}
+
+/** Convenience entry point for live Google Meet voice delegation (`gpt-live-1.2`). */
+export async function runVoiceAssistant(
+  input: Omit<AssistantInput, "channel">,
+): Promise<AssistantResult> {
+  return runSlackAssistant({ ...input, channel: "voice" });
 }

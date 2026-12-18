@@ -1,6 +1,7 @@
 "use client";
 
 import { useEffect, useRef, useState } from "react";
+import { buildDelegationQuery, type TranscriptTurn } from "@/lib/meet-agent";
 
 interface Props {
   token: string;
@@ -9,23 +10,49 @@ interface Props {
   videoRelayWsUrl?: string | null;
 }
 
-type AgentState = "connecting" | "listening" | "speaking" | "ended" | "error";
+type AgentState = "connecting" | "listening" | "thinking" | "speaking" | "ended" | "error";
 
-const VIDEO_IDLE_DETACH_MS = 20_000;
-const CANVAS_W = 480;
-const CANVAS_H = 270;
+const VIDEO_IDLE_DETACH_MS = 25_000;
+const CANVAS_W = 320;
+const CANVAS_H = 180;
+const DELEGATION_DEBOUNCE_MS = 180;
+const MAX_TRANSCRIPT_TURNS = 20;
+
+interface CanvasCaptureTrack extends MediaStreamTrack {
+  requestFrame?: () => void;
+}
+
+interface ExtendedRtpReceiver extends RTCRtpReceiver {
+  playoutDelayHint?: number;
+}
+
+function base64ToBlob(b64: string, mime = "image/png"): Blob {
+  const bin = atob(b64);
+  const bytes = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) {
+    bytes[i] = bin.charCodeAt(i);
+  }
+  return new Blob([bytes], { type: mime });
+}
 
 /**
  * Headless bot webpage rendered inside Recall.ai's Google Meet Chromium bot
  * (`output_media.camera.kind = "webpage"`).
  *
- * Audio-quality design for Recall's `web_4_core` Linux Chromium container:
- * - No `AudioContext` tap on the remote WebRTC `<audio>` track (avoids Chromium's
- *   buffer resampling/slurring bug on WebRTC remote tracks).
- * - Disables redundant browser mic DSP (`echoCancellation/noiseSuppression/AGC: false`)
- *   because Recall already delivers clean mixed meeting audio excluding bot playback.
- * - Caps video canvas stream to 1 fps at 480x270 (<=250 kbps) so H.264 encoding never
- *   starves WebRTC Opus audio decoding.
+ * Audio-quality & CPU design for Recall's software-rendered Chromium container:
+ * - Configures a 180ms WebRTC playout/jitter buffer (`jitterBufferTarget` +
+ *   `playoutDelayHint`) on OpenAI's incoming audio receiver so CPU/network jitter
+ *   never triggers Opus Packet Loss Concealment (robotic/choppy voice).
+ * - No `AudioContext` tap on the remote WebRTC `<audio>` track.
+ * - Disables redundant browser mic DSP (`echoCancellation/noiseSuppression/AGC: false`,
+ *   mono `channelCount: 1`) since Recall already provides clean echo-free meeting mix.
+ * - Demand-driven `canvas.captureStream(0)` + `requestFrame()` at 320x180 (<=150 kbps)
+ *   with off-main-thread `createImageBitmap` decoding and a completely flat, static
+ *   DOM (zero shadows/gradients/CSS transitions) so Recall's 1280x720@15fps compositor
+ *   and H.264 encoder never starve audio.
+ * - Full-duplex `gpt-live-1.2` client delegation (`session.delegation.created` ->
+ *   `POST /api/meet-agent/delegate` -> `session.commentary.append`) giving Newton
+ *   live read-only access to all 10 Silent Witness GTM data sources.
  */
 export function MeetAgentClient({ token, botName, roleLabel, videoRelayWsUrl }: Props) {
   const audioRef = useRef<HTMLAudioElement | null>(null);
@@ -43,9 +70,139 @@ export function MeetAgentClient({ token, botName, roleLabel, videoRelayWsUrl }: 
     let videoReconnectTimer: ReturnType<typeof setTimeout> | null = null;
     let videoIdleTimer: ReturnType<typeof setTimeout> | null = null;
     let canvasStream: MediaStream | null = null;
+    let canvasTrack: CanvasCaptureTrack | null = null;
     let videoTrackAttached = false;
+    let lastVisionLabel: string | null = null;
+    let frameBusy = false;
+    let eventSeq = 0;
+
+    // Rolling transcript history for `gpt-live-1.2` client delegation (stored in
+    // closures rather than React state to avoid per-token DOM repaints).
+    const transcriptTurns: TranscriptTurn[] = [];
+    let pendingUser = "";
+    let pendingAssistant = "";
+    const handledDelegations = new Set<string>();
+    const activeTimers = new Set<ReturnType<typeof setTimeout>>();
+
+    function setTimer(fn: () => void, ms: number): ReturnType<typeof setTimeout> {
+      const id = setTimeout(() => {
+        activeTimers.delete(id);
+        fn();
+      }, ms);
+      activeTimers.add(id);
+      return id;
+    }
+
+    function clearTimer(id: ReturnType<typeof setTimeout> | null) {
+      if (!id) return;
+      clearTimeout(id);
+      activeTimers.delete(id);
+    }
+
+    function pushTurn(role: "user" | "assistant", text: string) {
+      const clean = text.replace(/\s+/g, " ").trim();
+      if (!clean) return;
+      const last = transcriptTurns[transcriptTurns.length - 1];
+      if (last && last.role === role) {
+        last.content = `${last.content} ${clean}`.trim();
+      } else {
+        transcriptTurns.push({ role, content: clean });
+        if (transcriptTurns.length > MAX_TRANSCRIPT_TURNS) {
+          transcriptTurns.splice(0, transcriptTurns.length - MAX_TRANSCRIPT_TURNS);
+        }
+      }
+    }
+
+    function sendEvent(payload: Record<string, unknown>) {
+      if (closed || !dc || dc.readyState !== "open") return;
+      try {
+        dc.send(JSON.stringify({ event_id: `sw_${++eventSeq}`, ...payload }));
+      } catch {
+        // Ignore transient channel errors.
+      }
+    }
+
+    async function handleDelegation(delegationId: string) {
+      if (closed || handledDelegations.has(delegationId)) return;
+      handledDelegations.add(delegationId);
+
+      // Brief debounce so any final input_transcript.delta fragment arrives.
+      await new Promise<void>((resolve) => {
+        setTimer(resolve, DELEGATION_DEBOUNCE_MS);
+      });
+      if (closed) return;
+
+      const { question, history } = buildDelegationQuery(transcriptTurns, pendingUser);
+      if (pendingUser.trim()) {
+        pushTurn("user", pendingUser);
+        pendingUser = "";
+      }
+
+      setState("thinking");
+      setDetail("Checking live GTM data...");
+
+      const progressTimer = setTimer(() => {
+        sendEvent({
+          type: "session.thinking.append",
+          delegation_id: delegationId,
+          content: "Still querying live Silent Witness GTM systems.",
+        });
+      }, 5000);
+
+      try {
+        const res = await fetch("/api/meet-agent/delegate", {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: `Bearer ${token}`,
+          },
+          body: JSON.stringify({ delegationId, question, history }),
+        });
+
+        clearTimer(progressTimer);
+        if (closed) return;
+
+        const data = (await res.json().catch(() => ({}))) as {
+          commentary?: string;
+          background?: string | null;
+        };
+
+        if (data.background) {
+          sendEvent({
+            type: "session.thinking.append",
+            delegation_id: delegationId,
+            content: data.background,
+          });
+        }
+
+        const commentary =
+          data.commentary ||
+          "I checked the live GTM data, but didn't get a clear result — could you rephrase that?";
+
+        sendEvent({
+          type: "session.commentary.append",
+          delegation_id: delegationId,
+          content: commentary,
+        });
+
+        setState("listening");
+        setDetail("Live · Listening");
+      } catch {
+        clearTimer(progressTimer);
+        if (closed) return;
+        sendEvent({
+          type: "session.commentary.append",
+          delegation_id: delegationId,
+          content: "I hit a quick snag reaching the GTM dashboard — could you ask that again in a second?",
+        });
+        setState("listening");
+        setDetail("Live · Listening");
+      }
+    }
 
     function cleanup() {
+      for (const id of activeTimers) clearTimeout(id);
+      activeTimers.clear();
       if (videoReconnectTimer) {
         clearTimeout(videoReconnectTimer);
         videoReconnectTimer = null;
@@ -63,6 +220,7 @@ export function MeetAgentClient({ token, botName, roleLabel, videoRelayWsUrl }: 
       if (canvasStream) {
         for (const t of canvasStream.getTracks()) t.stop();
         canvasStream = null;
+        canvasTrack = null;
       }
       if (dc) {
         try {
@@ -87,13 +245,14 @@ export function MeetAgentClient({ token, botName, roleLabel, videoRelayWsUrl }: 
         setState("connecting");
         setDetail("Connecting to meeting audio...");
 
-        // Recall's virtual meeting mic is already echo-free and mixed; disable
-        // Chromium's software DSP so it doesn't distort or add latency.
+        // Recall's virtual meeting mic is already echo-free and mono-mixed; disable
+        // Chromium's software DSP so it doesn't distort audio or burn CPU.
         micStream = await navigator.mediaDevices.getUserMedia({
           audio: {
             echoCancellation: false,
             noiseSuppression: false,
             autoGainControl: false,
+            channelCount: 1,
           },
         });
         if (closed) {
@@ -104,10 +263,23 @@ export function MeetAgentClient({ token, botName, roleLabel, videoRelayWsUrl }: 
         pc = new RTCPeerConnection();
 
         pc.ontrack = (ev) => {
-          const remoteStream = ev.streams[0];
+          if (ev.track.kind !== "audio") return;
+          const receiver = ev.receiver as ExtendedRtpReceiver | undefined;
+          if (receiver) {
+            // Give Chromium a 180ms jitter buffer cushion so scheduling spikes on
+            // Recall's 4-core container never trigger Opus PLC (robotic/choppy voice).
+            try {
+              if ("jitterBufferTarget" in receiver) {
+                receiver.jitterBufferTarget = 180;
+              }
+              if ("playoutDelayHint" in receiver) {
+                receiver.playoutDelayHint = 0.18;
+              }
+            } catch {}
+          }
           const el = audioRef.current;
-          if (!el || !remoteStream) return;
-          el.srcObject = remoteStream;
+          if (!el) return;
+          el.srcObject = new MediaStream([ev.track]);
           el.play().catch(() => {
             setNeedsClick(true);
           });
@@ -147,13 +319,15 @@ export function MeetAgentClient({ token, botName, roleLabel, videoRelayWsUrl }: 
           try {
             const msg = JSON.parse(String(ev.data)) as {
               type?: string;
-              session?: { id?: string };
+              delta?: string;
+              delegation?: { id?: string; target?: string };
               error?: { message?: string };
             };
             const t = msg.type || "";
+
             if (t === "session.started") {
               setState("listening");
-              setDetail("Live · Listening");
+              setDetail("Live · GTM Data Ready");
             } else if (t === "session.closed") {
               setState("ended");
               setDetail("Session ended");
@@ -161,10 +335,20 @@ export function MeetAgentClient({ token, botName, roleLabel, videoRelayWsUrl }: 
             } else if (t === "error") {
               setState("error");
               setDetail(msg.error?.message || "Live session error");
-            } else if (t.includes("output_audio") && (t.includes("started") || t.includes("delta"))) {
-              setState("speaking");
-            } else if (t.includes("output_audio") && (t.includes("done") || t.includes("stopped") || t.includes("ended"))) {
-              setState("listening");
+            } else if (t === "session.input_transcript.delta" && typeof msg.delta === "string") {
+              if (pendingAssistant.trim()) {
+                pushTurn("assistant", pendingAssistant);
+                pendingAssistant = "";
+              }
+              pendingUser += msg.delta;
+            } else if (t === "session.output_transcript.delta" && typeof msg.delta === "string") {
+              if (pendingUser.trim()) {
+                pushTurn("user", pendingUser);
+                pendingUser = "";
+              }
+              pendingAssistant += msg.delta;
+            } else if (t === "session.delegation.created" && msg.delegation?.id) {
+              handleDelegation(msg.delegation.id).catch(() => {});
             }
           } catch {
             // Ignore non-JSON frames.
@@ -216,56 +400,72 @@ export function MeetAgentClient({ token, botName, roleLabel, videoRelayWsUrl }: 
 
         await pc.setRemoteDescription({ type: "answer", sdp: data.sdp });
         setState("listening");
-        setDetail("Live · Listening");
+        setDetail("Live · GTM Data Ready");
 
         if (videoRelayWsUrl && videoTransceiver) {
           const canvas = document.createElement("canvas");
           canvas.width = CANVAS_W;
           canvas.height = CANVAS_H;
-          const ctx2d = canvas.getContext("2d");
+          const ctx2d = canvas.getContext("2d", { alpha: false });
           if (ctx2d) {
             ctx2d.fillStyle = "#000000";
             ctx2d.fillRect(0, 0, canvas.width, canvas.height);
           }
 
-          const attachTrack = async () => {
+          const attachTrack = async (label: string) => {
             if (videoTrackAttached || closed || !videoTransceiver) return;
-            canvasStream = canvas.captureStream(1);
-            const track = canvasStream.getVideoTracks()[0];
+            // captureStream(0) emits frames ONLY on explicit requestFrame() — zero idle H.264 CPU.
+            canvasStream = canvas.captureStream(0);
+            const track = (canvasStream.getVideoTracks()[0] ?? null) as CanvasCaptureTrack | null;
             if (track) {
+              canvasTrack = track;
               await videoTransceiver.sender.replaceTrack(track);
-              // Cap video bitrate/fps so H.264 never competes with Opus audio on web_4_core.
               try {
                 const params = videoTransceiver.sender.getParameters();
                 if (params.encodings && params.encodings.length > 0) {
-                  params.encodings[0].maxBitrate = 250_000;
+                  params.encodings[0].maxBitrate = 150_000;
                   params.encodings[0].maxFramerate = 1;
                   await videoTransceiver.sender.setParameters(params);
                 }
               } catch {}
               videoTrackAttached = true;
+              sendEvent({
+                type: "session.thinking.append",
+                delegation_id: null,
+                content: `Live video feed resumed (${label}). Use new frames to describe what is visible.`,
+              });
             }
           };
 
           const detachTrack = async () => {
             if (!videoTrackAttached || !videoTransceiver) return;
             videoTrackAttached = false;
-            setVisionLabel(null);
+            if (lastVisionLabel !== null) {
+              lastVisionLabel = null;
+              setVisionLabel(null);
+            }
             try {
               await videoTransceiver.sender.replaceTrack(null);
             } catch {}
             if (canvasStream) {
               for (const t of canvasStream.getTracks()) t.stop();
               canvasStream = null;
+              canvasTrack = null;
             }
+            sendEvent({
+              type: "session.thinking.append",
+              delegation_id: null,
+              content: "Camera and screen share are now off. Treat earlier video frames as history.",
+            });
           };
 
           const openRelay = () => {
             if (closed) return;
             const ws = new WebSocket(videoRelayWsUrl);
             videoWs = ws;
-            ws.onmessage = (ev) => {
-              if (closed || !ctx2d) return;
+            ws.onmessage = async (ev) => {
+              if (closed || !ctx2d || frameBusy) return;
+              frameBusy = true;
               try {
                 const msg = JSON.parse(String(ev.data)) as {
                   type?: string;
@@ -275,39 +475,47 @@ export function MeetAgentClient({ token, botName, roleLabel, videoRelayWsUrl }: 
                 };
                 if (msg.type !== "frame" || !msg.png) return;
 
-                const img = new Image();
-                img.onload = () => {
+                const blob = base64ToBlob(msg.png, "image/png");
+                const bitmap = await createImageBitmap(blob);
+                try {
                   if (closed) return;
                   ctx2d.fillStyle = "#000000";
                   ctx2d.fillRect(0, 0, canvas.width, canvas.height);
-                  const scale = Math.min(canvas.width / img.width, canvas.height / img.height);
-                  const w = img.width * scale;
-                  const h = img.height * scale;
-                  ctx2d.drawImage(img, (canvas.width - w) / 2, (canvas.height - h) / 2, w, h);
+                  const scale = Math.min(canvas.width / bitmap.width, canvas.height / bitmap.height);
+                  const w = bitmap.width * scale;
+                  const h = bitmap.height * scale;
+                  ctx2d.drawImage(bitmap, (canvas.width - w) / 2, (canvas.height - h) / 2, w, h);
 
                   const label =
                     msg.kind === "screenshare"
                       ? `${msg.participant || "Participant"} · Screen`
                       : msg.participant || "Participant";
-                  ctx2d.font = "600 12px sans-serif";
-                  const padX = 6;
+                  ctx2d.font = "600 11px sans-serif";
+                  const padX = 5;
                   const textW = ctx2d.measureText(label).width;
-                  ctx2d.fillStyle = "rgba(0,0,0,0.65)";
-                  ctx2d.fillRect(8, 8, textW + padX * 2, 20);
+                  ctx2d.fillStyle = "rgba(0,0,0,0.7)";
+                  ctx2d.fillRect(6, 6, textW + padX * 2, 18);
                   ctx2d.fillStyle = "#ffffff";
-                  ctx2d.fillText(label, 8 + padX, 22);
+                  ctx2d.fillText(label, 6 + padX, 19);
 
-                  setVisionLabel(label);
-                  attachTrack().catch(() => {});
+                  if (label !== lastVisionLabel) {
+                    lastVisionLabel = label;
+                    setVisionLabel(label);
+                  }
+                  await attachTrack(label);
+                  canvasTrack?.requestFrame?.();
 
                   if (videoIdleTimer) clearTimeout(videoIdleTimer);
                   videoIdleTimer = setTimeout(() => {
                     detachTrack().catch(() => {});
                   }, VIDEO_IDLE_DETACH_MS);
-                };
-                img.src = `data:image/png;base64,${msg.png}`;
+                } finally {
+                  bitmap.close();
+                }
               } catch {
                 // Ignore malformed frame.
+              } finally {
+                frameBusy = false;
               }
             };
             ws.onclose = () => {
@@ -334,46 +542,45 @@ export function MeetAgentClient({ token, botName, roleLabel, videoRelayWsUrl }: 
     };
   }, [token, videoRelayWsUrl]);
 
-  const ringClass =
-    state === "speaking"
-      ? "ring-4 ring-emerald-400/80 scale-105"
-      : state === "listening"
-        ? "ring-2 ring-sky-400/60"
+  const badgeBorder =
+    state === "thinking"
+      ? "border-amber-400"
+      : state === "listening" || state === "speaking"
+        ? "border-sky-400"
         : state === "error"
-          ? "ring-2 ring-rose-500/70"
-          : "ring-2 ring-zinc-600/60";
+          ? "border-rose-500"
+          : "border-zinc-700";
 
   const statusColor =
-    state === "speaking"
-      ? "text-emerald-300"
-      : state === "listening"
+    state === "thinking"
+      ? "text-amber-300"
+      : state === "listening" || state === "speaking"
         ? "text-sky-300"
         : state === "error"
           ? "text-rose-400"
           : "text-zinc-400";
 
+  // Flat, zero-animation, zero-shadow DOM to minimize software repaint CPU on Recall web_4_core.
   return (
     <main className="min-h-screen w-full bg-zinc-950 text-zinc-100 flex flex-col items-center justify-center p-8 select-none">
       <audio ref={audioRef} autoPlay playsInline />
       <div
-        className={`w-36 h-36 rounded-full bg-gradient-to-br from-sky-500 via-indigo-600 to-violet-700 flex items-center justify-center shadow-2xl transition-all duration-150 ${ringClass}`}
+        className={`w-32 h-32 rounded-full bg-indigo-600 border-4 flex items-center justify-center ${badgeBorder}`}
       >
-        <span className="text-5xl font-semibold tracking-tight text-white">
+        <span className="text-5xl font-semibold text-white">
           {botName.slice(0, 1).toUpperCase()}
         </span>
       </div>
 
-      <h1 className="mt-6 text-2xl font-semibold tracking-tight text-white">{botName}</h1>
+      <h1 className="mt-5 text-2xl font-semibold text-white">{botName}</h1>
       <p className="mt-1 text-sm text-zinc-400">
-        {roleLabel} · GPT-Live-1.2{videoRelayWsUrl ? " · Vision" : ""}
+        {roleLabel} · Live GTM Data{videoRelayWsUrl ? " · Vision" : ""}
       </p>
 
-      <div className={`mt-4 text-sm font-medium ${statusColor}`}>
-        {state === "speaking" ? "Speaking..." : detail}
-      </div>
+      <div className={`mt-4 text-sm font-medium ${statusColor}`}>{detail}</div>
 
       {visionLabel && (
-        <div className="mt-2 px-3 py-1 rounded-full bg-zinc-900 border border-zinc-800 text-xs text-emerald-300">
+        <div className="mt-2 px-3 py-1 rounded bg-zinc-900 border border-zinc-800 text-xs text-emerald-300">
           Seeing: {visionLabel}
         </div>
       )}
@@ -385,7 +592,7 @@ export function MeetAgentClient({ token, botName, roleLabel, videoRelayWsUrl }: 
             audioRef.current?.play().catch(() => {});
             setNeedsClick(false);
           }}
-          className="mt-4 px-4 py-2 rounded-md bg-sky-600 text-white text-sm font-medium"
+          className="mt-4 px-4 py-2 rounded bg-sky-600 text-white text-sm font-medium"
         >
           Enable Audio
         </button>

@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   DEFAULT_LIVE_MODEL,
+  buildDelegationQuery,
   buildOpenAiLiveSessionPayload,
   buildRecallBotPayload,
   buildRecallVideoWsUrl,
@@ -9,6 +10,7 @@ import {
   normalizeMeetingUrl,
   normalizeSdpOffer,
   resolvePersona,
+  sanitizeCommentaryForSpeech,
   verifyMeetAgentToken,
 } from "@/lib/meet-agent";
 
@@ -18,7 +20,13 @@ describe("meet-agent tokens", () => {
 
   it("signs and verifies a valid token", () => {
     const token = createMeetAgentToken(
-      { persona: "newton", botName: "Newton", voice: "ash", speechEagerness: "medium" },
+      {
+        persona: "newton",
+        botName: "Newton",
+        voice: "cedar",
+        speechEagerness: "medium",
+        askerEmail: "saif@silentwitness.ai",
+      },
       secret,
       now,
       3600,
@@ -27,8 +35,9 @@ describe("meet-agent tokens", () => {
     expect(decoded).toEqual({
       persona: "newton",
       botName: "Newton",
-      voice: "ash",
+      voice: "cedar",
       speechEagerness: "medium",
+      askerEmail: "saif@silentwitness.ai",
       exp: Math.floor(now / 1000) + 3600,
     });
   });
@@ -83,12 +92,25 @@ describe("payload builders", () => {
     expect(payload.recording_config?.realtime_endpoints[0]?.url).toBe(videoWsUrl);
   });
 
-  it("builds an OpenAI gpt-live-1.2 WebRTC session payload", () => {
-    const persona = resolvePersona("newton", { voice: "ash", speechEagerness: "low" });
+  it("supports optional web_gpu variant and audio-only mode", () => {
+    const payload = buildRecallBotPayload({
+      meetingUrl: "https://meet.google.com/abc-defg-hij",
+      agentUrl: "https://gtm-dashboard-fawn.vercel.app/meet-agent?token=tok",
+      botName: "Newton",
+      videoWsUrl: null,
+      variant: "web_gpu",
+    });
+    expect(payload.variant.google_meet).toBe("web_gpu");
+    expect(payload.recording_config).toBeUndefined();
+  });
+
+  it("builds an OpenAI gpt-live-1.2 WebRTC session payload with client delegation", () => {
+    const persona = resolvePersona("newton", { voice: "cedar", speechEagerness: "low" });
     const body = buildOpenAiLiveSessionPayload({ sdp: "v=0\r\n...", persona });
     expect(body.session.model).toBe(DEFAULT_LIVE_MODEL);
     expect(body.session.model).toBe("gpt-live-1.2");
-    expect(body.session.audio.output.voice).toBe("ash");
+    expect(body.session.delegation).toEqual({ type: "client", acknowledgement_delay_ms: 800 });
+    expect(body.session.audio.output.voice).toBe("cedar");
     expect(body.session.speech_eagerness).toBe("low");
     expect(body.transport).toEqual({ type: "webrtc", sdp: "v=0\r\n..." });
   });
@@ -97,5 +119,36 @@ describe("payload builders", () => {
     expect(normalizeSdpOffer("v=0\no=- 1 2 IN IP4 127.0.0.1")).toBe("v=0\r\no=- 1 2 IN IP4 127.0.0.1\r\n");
     expect(normalizeSdpOffer("v=0\r\ns=-\r\n\r\n")).toBe("v=0\r\ns=-\r\n");
     expect(normalizeSdpOffer("not-an-sdp")).toBeNull();
+  });
+});
+
+describe("client delegation helpers", () => {
+  it("extracts latest user question and preserves prior conversation history", () => {
+    const { question, history } = buildDelegationQuery(
+      [
+        { role: "user", content: "What's our revenue this month?" },
+        { role: "assistant", content: "December gross revenue is $31,400 so far." },
+      ],
+      "And how many active subscribers do we have?",
+    );
+    expect(question).toBe("And how many active subscribers do we have?");
+    expect(history).toEqual([
+      { role: "user", content: "What's our revenue this month?" },
+      { role: "assistant", content: "December gross revenue is $31,400 so far." },
+    ]);
+  });
+
+  it("strips markdown/URLs and splits long replies cleanly for speech", () => {
+    const res = sanitizeCommentaryForSpeech(
+      "**December revenue** is $31,400 ([Chudacoff](/firms/123)) — see https://gtm-dashboard-fawn.vercel.app for details.",
+    );
+    expect(res.commentary).toBe("December revenue is $31,400 (Chudacoff) — see for details.");
+    expect(res.background).toBeNull();
+
+    const longText = `${"First sentence about MRR and active plans. ".repeat(30)}Final note.`;
+    const split = sanitizeCommentaryForSpeech(longText, 200);
+    expect(split.commentary.length).toBeLessThanOrEqual(200);
+    expect(split.commentary.endsWith(".")).toBe(true);
+    expect(split.background).toBeTruthy();
   });
 });

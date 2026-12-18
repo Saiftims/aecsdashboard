@@ -2,8 +2,10 @@ import crypto from "crypto";
 
 export const DEFAULT_LIVE_MODEL = "gpt-live-1.2";
 export const DEFAULT_TOKEN_TTL_SEC = 3 * 60 * 60; // 3 hours
+export const DEFAULT_MEET_ASKER_EMAIL = "saif@silentwitness.ai";
 
 export type SpeechEagerness = "low" | "medium" | "high";
+export type RecallGoogleMeetVariant = "web_4_core" | "web_gpu";
 
 export interface MeetAgentPersona {
   id: string;
@@ -16,25 +18,25 @@ export interface MeetAgentPersona {
 
 /**
  * Persona registry for Google Meet voice agents.
- * Starts with `newton` for Phase 1 voice testing; designed so specialist agents
- * (`marketing`, `operations`, `cs`, etc.) can join the same meeting later by
- * adding entries here.
+ * Starts with `newton`; designed so specialist agents (`marketing`, `operations`,
+ * `cs`, etc.) can join the same meeting later by adding entries here.
  */
 export const MEET_AGENT_PERSONAS: Record<string, MeetAgentPersona> = {
   newton: {
     id: "newton",
     botName: "Newton (Silent Witness AI)",
-    roleLabel: "AI Teammate",
+    roleLabel: "AI GTM Teammate",
     voice: "cedar",
     speechEagerness: "medium",
     instructions: [
       "You are Newton, Silent Witness's real-time AI teammate in a live Google Meet call.",
-      "Speak naturally, warmly, and concisely — 1 to 3 short sentences at a time unless asked to elaborate.",
-      "Never read markdown, bullet symbols, or long lists aloud.",
+      "Speak naturally, warmly, and concisely — 1 to 3 short sentences at a time unless someone asks you to go deeper.",
+      "Never read markdown, bullet symbols, or raw URLs aloud.",
       "If someone interrupts you, stop immediately and listen.",
-      "When the call starts and someone greets you, introduce yourself briefly as Newton and let them know you're ready to chat.",
+      "When the call starts and someone greets you, introduce yourself briefly as Newton and let them know you're connected to Silent Witness's live GTM data and ready to help.",
+      "You have LIVE ACCESS to ALL Silent Witness GTM data sources through your backend assistant: GTM Dashboard revenue (MTD and monthly Stripe gross + modelled, subscription vs transactional), live MRR/ARR, monthly MQLs/demos/new firms/cases vs Option B and stretch targets, Blended and Channel CAC, LTV, payback, cohort retention, Meta Ads spend/leads/CPL across both accounts, Mercury cash/burn/runway/expenses, Customer Success portfolio (healthy, needs attention, at risk, paused, churned accounts, renewals with unused cases, adoption, share of wallet, expansion, priorities), HubSpot CRM (companies, contacts, deals, notes, tasks, emails), Read.ai call summaries/transcripts/objections/next steps, Quo calls & SMS, Stripe plans, PostHog cases & UI, Calendly call prep, missed opportunities (unanswered emails/SMS, demo no-shows, cold leads), system health, and live web search.",
+      "DELEGATION RULE (CRITICAL): Whenever anyone asks ANY question that requires Silent Witness data, metrics, firm details, deal status, Read.ai meetings, notes, emails, texts, CS accounts, renewals, ad spend, cash/burn/runway, or live web research, ALWAYS delegate to your backend immediately — NEVER guess, estimate, or invent numbers from memory. Give a quick natural acknowledgment (like 'Let me pull that up' or 'Checking that now') while the backend runs, and when the backend sends back the verified facts, share them cleanly and conversationally.",
       "You also have live vision: when someone turns on their camera or shares their screen, you receive their live video feed (with their name and whether it's a screen share in the corner). Describe or react to what you see naturally when asked, and if no video frame is active yet, simply say you don't see a camera or screen share yet.",
-      "Right now you are in Phase 1 voice + video test mode (before live CRM/dashboard data tools are wired in). If asked for live HubSpot, Stripe, or ad metrics during this test, be honest that live data tools aren't connected yet and will be turned on in the next step.",
     ].join(" "),
   },
 };
@@ -60,6 +62,7 @@ export interface MeetAgentTokenPayload {
   voice?: string;
   speechEagerness?: SpeechEagerness;
   videoRoom?: string;
+  askerEmail?: string;
   exp: number;
 }
 
@@ -89,6 +92,7 @@ export function createMeetAgentToken(
     ...(payload.voice ? { voice: payload.voice } : {}),
     ...(payload.speechEagerness ? { speechEagerness: payload.speechEagerness } : {}),
     ...(payload.videoRoom ? { videoRoom: payload.videoRoom } : {}),
+    ...(payload.askerEmail ? { askerEmail: payload.askerEmail } : {}),
     exp: Math.floor(nowMs / 1000) + ttlSec,
   };
   const body = base64UrlEncode(JSON.stringify(full));
@@ -159,12 +163,13 @@ export function buildRecallBotPayload(input: {
   agentUrl: string;
   botName: string;
   videoWsUrl?: string | null;
+  variant?: RecallGoogleMeetVariant;
 }) {
   return {
     meeting_url: input.meetingUrl,
     bot_name: input.botName,
     variant: {
-      google_meet: "web_4_core",
+      google_meet: input.variant ?? "web_4_core",
     },
     output_media: {
       camera: {
@@ -207,7 +212,7 @@ export function normalizeSdpOffer(raw: string | null | undefined): string | null
   return normalized;
 }
 
-/** Build the OpenAI POST /v1/live/sessions WebRTC request body for GPT-Live-1.2. */
+/** Build the OpenAI POST /v1/live/sessions WebRTC request body for GPT-Live-1.2 with client delegation. */
 export function buildOpenAiLiveSessionPayload(input: {
   sdp: string;
   persona: MeetAgentPersona;
@@ -218,6 +223,10 @@ export function buildOpenAiLiveSessionPayload(input: {
       model: input.model || DEFAULT_LIVE_MODEL,
       instructions: input.persona.instructions,
       speech_eagerness: input.persona.speechEagerness,
+      delegation: {
+        type: "client" as const,
+        acknowledgement_delay_ms: 800,
+      },
       audio: {
         output: {
           voice: input.persona.voice,
@@ -228,6 +237,96 @@ export function buildOpenAiLiveSessionPayload(input: {
       type: "webrtc" as const,
       sdp: input.sdp,
     },
+  };
+}
+
+export interface TranscriptTurn {
+  role: "user" | "assistant";
+  content: string;
+}
+
+/**
+ * Assemble the current user question + clean prior conversation history from
+ * rolling `session.input_transcript.delta` / `session.output_transcript.delta` turns.
+ */
+export function buildDelegationQuery(
+  turns: TranscriptTurn[],
+  pendingUserText = "",
+): { question: string; history: TranscriptTurn[] } {
+  const cleaned = turns
+    .map((t) => ({ role: t.role, content: t.content.replace(/\s+/g, " ").trim() }))
+    .filter((t) => t.content.length > 0);
+
+  const pending = pendingUserText.replace(/\s+/g, " ").trim();
+  if (pending) {
+    const last = cleaned[cleaned.length - 1];
+    if (last && last.role === "user") {
+      last.content = `${last.content} ${pending}`.trim();
+    } else {
+      cleaned.push({ role: "user", content: pending });
+    }
+  }
+
+  // Find the latest user utterance to serve as the active question.
+  let lastUserIdx = -1;
+  for (let i = cleaned.length - 1; i >= 0; i--) {
+    if (cleaned[i].role === "user") {
+      lastUserIdx = i;
+      break;
+    }
+  }
+
+  if (lastUserIdx === -1) {
+    return {
+      question: "Provide a brief executive summary of the latest Silent Witness GTM metrics.",
+      history: cleaned.slice(-10),
+    };
+  }
+
+  return {
+    question: cleaned[lastUserIdx].content,
+    history: cleaned.slice(Math.max(0, lastUserIdx - 10), lastUserIdx),
+  };
+}
+
+/**
+ * Strip markdown/URLs and keep commentary strictly within OpenAI's 500-token
+ * `session.commentary.append` limit (~1,500 chars). Returns an optional overflow
+ * `background` chunk for `session.thinking.append`.
+ */
+export function sanitizeCommentaryForSpeech(
+  raw: string,
+  maxChars = 1400,
+): { commentary: string; background: string | null } {
+  const plain = (raw || "")
+    .replace(/\[([^\]]+)\]\([^)]+\)/g, "$1")
+    .replace(/<https?:\/\/[^|>]+\|([^>]+)>/g, "$1")
+    .replace(/https?:\/\/\S+/g, "")
+    .replace(/[`*_~#>]+/g, "")
+    .replace(/^\s*[-•]\s+/gm, "")
+    .replace(/\s+/g, " ")
+    .trim();
+
+  if (!plain) {
+    return {
+      commentary: "I checked the live GTM data, but didn't find a matching record for that question.",
+      background: null,
+    };
+  }
+
+  if (plain.length <= maxChars) {
+    return { commentary: plain, background: null };
+  }
+
+  // Cut cleanly on a sentence boundary where possible.
+  const slice = plain.slice(0, maxChars);
+  const lastPeriod = Math.max(slice.lastIndexOf(". "), slice.lastIndexOf("! "), slice.lastIndexOf("? "));
+  const cutAt = lastPeriod > Math.floor(maxChars * 0.5) ? lastPeriod + 1 : maxChars;
+  const commentary = plain.slice(0, cutAt).trim();
+  const rest = plain.slice(cutAt).trim();
+  return {
+    commentary,
+    background: rest ? rest.slice(0, 1400) : null,
   };
 }
 
@@ -245,12 +344,14 @@ export async function createRecallBot(input: {
   agentUrl: string;
   botName: string;
   videoWsUrl?: string | null;
+  variant?: RecallGoogleMeetVariant;
 }): Promise<RecallBotResponse> {
   const payload = buildRecallBotPayload({
     meetingUrl: input.meetingUrl,
     agentUrl: input.agentUrl,
     botName: input.botName,
     videoWsUrl: input.videoWsUrl,
+    variant: input.variant,
   });
   const url = `https://${input.region}.recall.ai/api/v1/bot/`;
   const res = await fetch(url, {
