@@ -21,6 +21,7 @@ import { SALES_STAGES } from "@/lib/hubspot/stages";
 import { firmPlanAmount, firmPlanEnd } from "@/lib/queries";
 import { includedCases } from "@/lib/subscribers";
 import { selectAll, supabaseService } from "@/lib/supabase/server";
+import { stateCentroidFallback } from "@/lib/us-geo";
 
 export type CsPeriodId = "this_month" | "30d" | "90d" | "6m";
 
@@ -58,9 +59,15 @@ export interface CsAccount {
   ownerName: string;
   ownerFirst: string;
   segment: "small" | "mid_size" | "large" | "strategic";
+  address: string | null;
   city: string | null;
   state: string | null;
+  zip: string | null;
+  phone: string | null;
   territory: string | null;
+  lat: number | null;
+  lng: number | null;
+  geoPrecision: "street" | "zip" | "city" | "state" | null;
   cms: string | null;
   planName: string;
   planKey: string;
@@ -656,7 +663,8 @@ export async function csPortfolio(now = new Date()): Promise<CsPortfolioData> {
   const monthProgress = clamp(now.getUTCDate() / daysInMonth, 0.08, 1);
   const since180dIso = new Date(nowMs - 365 * 86_400_000).toISOString();
 
-  const [companies, cases, subs, contacts, deals, owners, readaiRows, tasksRes, touchesRes] = await Promise.all([
+  type GeoCacheEntry = { lat: number; lng: number; precision?: "street" | "zip" | "city" | "state" };
+  const [companies, cases, subs, contacts, deals, owners, readaiRows, tasksRes, touchesRes, geoRes] = await Promise.all([
     selectAll<CoRow>(
       "companies",
       "hubspot_id, name, domain, firm_segment, monthly_case_target, cases_lifetime, cases_this_month, cases_30d, cases_prev_30d, first_case_at, last_case_at, signed_up_at, subscribed_at, billing_type, subscription_monthly_amount, account_health, open_issue_count, next_cs_action, next_cs_action_due_date, properties",
@@ -694,6 +702,11 @@ export async function csPortfolio(now = new Date()): Promise<CsPortfolioData> {
       .order("occurred_at", { ascending: false })
       .limit(1000)
       .then((r) => (r.data ?? []) as ActivityRow[]),
+    sb.from("settings")
+      .select("value")
+      .eq("key", "cs_company_geocodes")
+      .maybeSingle()
+      .then((r) => ((r.data?.value ?? {}) as Record<string, GeoCacheEntry>)),
   ]);
 
   // Owners lookup
@@ -992,6 +1005,19 @@ export async function csPortfolio(now = new Date()): Promise<CsPortfolioData> {
     const segment: CsAccount["segment"] =
       segRaw === "mid_size" || segRaw === "large" || segRaw === "strategic" ? segRaw : "small";
 
+    const streetAddress = typeof props.address === "string" ? props.address.trim() || null : null;
+    const zip = typeof props.zip === "string" ? props.zip.trim() || null : null;
+    const phone = typeof props.phone === "string" ? props.phone.trim() || null : null;
+    const cachedGeo = geoRes[c.hubspot_id];
+    const fallbackGeo = !cachedGeo ? stateCentroidFallback(territory, c.hubspot_id) : null;
+    const lat = cachedGeo?.lat ?? fallbackGeo?.lat ?? null;
+    const lng = cachedGeo?.lng ?? fallbackGeo?.lng ?? null;
+    const geoPrecision: CsAccount["geoPrecision"] = cachedGeo
+      ? (cachedGeo.precision ?? "street")
+      : fallbackGeo
+        ? "state"
+        : null;
+
     accounts.push({
       companyId: c.hubspot_id,
       firm: c.name ?? c.domain ?? c.hubspot_id,
@@ -1000,9 +1026,15 @@ export async function csPortfolio(now = new Date()): Promise<CsPortfolioData> {
       ownerName,
       ownerFirst,
       segment,
+      address: streetAddress,
       city,
       state,
+      zip,
+      phone,
       territory,
+      lat,
+      lng,
+      geoPrecision,
       cms,
       planName: liveSub?.plan_name ?? (hsFlatActive ? "Flat plan" : canceledSub?.plan_name ? `${canceledSub.plan_name} (canceled)` : "Transactional"),
       planKey: plan.key,

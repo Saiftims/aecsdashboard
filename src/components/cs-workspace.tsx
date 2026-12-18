@@ -5,11 +5,11 @@ import {
   ChevronDown,
   ChevronRight,
   Columns3,
-  MapPin,
   Search,
   SlidersHorizontal,
   X,
 } from "lucide-react";
+import dynamic from "next/dynamic";
 import Link from "next/link";
 import { useEffect, useMemo, useRef, useState } from "react";
 import {
@@ -34,6 +34,15 @@ type KpiFilter = "total" | "healthy" | "attention" | "risk" | "churned" | "expan
 type ViewMode = "table" | "map" | "cards";
 type SortCol = "firm" | "owner" | "health" | "onboarding" | "usage" | "adoption" | "wallet" | "last" | "next";
 type ColKey = SortCol;
+
+const CsMapView = dynamic(() => import("@/components/cs-map-view"), {
+  ssr: false,
+  loading: () => (
+    <Card className="flex h-[612px] items-center justify-center text-xs text-zinc-500">
+      Loading US customer map…
+    </Card>
+  ),
+});
 
 const PERIOD_OPTIONS: { id: CsPeriodId; label: string }[] = [
   { id: "this_month", label: "This month" },
@@ -443,22 +452,6 @@ export function CsWorkspace({ data }: { data: CsPortfolioData }) {
       prev.includes(key) ? prev.filter((k) => k !== key) : ALL_COLS.map((c) => c.key).filter((k) => k === key || prev.includes(k)),
     );
   };
-
-  // Territory grouping for Map view
-  const territoryGroups = useMemo(() => {
-    const map = new Map<string, { territory: string; accounts: CsAccount[]; healthy: number; attention: number; risk: number; mrr: number }>();
-    for (const a of rows) {
-      const key = a.territory ?? "Unknown";
-      const g = map.get(key) ?? { territory: key, accounts: [], healthy: 0, attention: 0, risk: 0, mrr: 0 };
-      g.accounts.push(a);
-      if (a.healthBucket === "healthy") g.healthy += 1;
-      else if (a.healthBucket === "risk") g.risk += 1;
-      else if (a.healthBucket === "attention" || a.healthBucket === "insufficient") g.attention += 1;
-      g.mrr += a.mrr;
-      map.set(key, g);
-    }
-    return [...map.values()].sort((a, b) => b.accounts.length - a.accounts.length || b.mrr - a.mrr);
-  }, [rows]);
 
   const activeCols = ALL_COLS.filter((c) => visibleCols.includes(c.key));
   const periodLabel = PERIOD_OPTIONS.find((p) => p.id === period)?.label ?? "This month";
@@ -1023,55 +1016,8 @@ export function CsWorkspace({ data }: { data: CsPortfolioData }) {
           </div>
         </Card>
       ) : view === "map" ? (
-        /* Territory / Geographic view */
-        <div className="grid gap-3 md:grid-cols-2 lg:grid-cols-3">
-          {territoryGroups.length === 0 ? (
-            <Card className="col-span-full"><Empty>No accounts match these filters.</Empty></Card>
-          ) : territoryGroups.map((g) => (
-            <Card key={g.territory} className="p-4">
-              <div className="flex items-start justify-between gap-2">
-                <button
-                  type="button"
-                  onClick={() => { setTerritory(g.territory === "Unknown" ? "" : g.territory); setView("table"); setPage(0); }}
-                  className="flex items-center gap-1.5 text-sm font-semibold text-zinc-950 hover:text-blue-600 dark:text-white dark:hover:text-blue-400"
-                >
-                  <MapPin className="h-3.5 w-3.5 text-blue-600 dark:text-blue-400" />
-                  {g.territory}
-                </button>
-                <span className="text-xs font-medium tabular-nums text-zinc-500">
-                  {g.accounts.length} {g.accounts.length === 1 ? "firm" : "firms"}
-                  {g.mrr > 0 ? ` · $${Math.round(g.mrr).toLocaleString()}/mo` : ""}
-                </span>
-              </div>
-              <div className="mt-2 flex flex-wrap gap-1.5">
-                {g.healthy > 0 ? <Badge tone="green">{g.healthy} healthy</Badge> : null}
-                {g.attention > 0 ? <Badge tone="yellow">{g.attention} attention</Badge> : null}
-                {g.risk > 0 ? <Badge tone="red">{g.risk} at risk</Badge> : null}
-              </div>
-              <div className="mt-3 divide-y divide-zinc-100 border-t border-zinc-100 dark:divide-zinc-800 dark:border-zinc-800">
-                {g.accounts.slice(0, 6).map((a) => (
-                  <div key={a.companyId} className="flex items-center justify-between gap-2 py-1.5 text-xs">
-                    <Link href={`/firms/${a.companyId}`} className="truncate font-medium text-zinc-800 hover:text-blue-600 hover:underline dark:text-zinc-200">
-                      {a.firm}
-                    </Link>
-                    <span className="shrink-0 text-[11px] text-zinc-400">
-                      {a.city ?? ""}
-                    </span>
-                  </div>
-                ))}
-                {g.accounts.length > 6 ? (
-                  <button
-                    type="button"
-                    onClick={() => { setTerritory(g.territory === "Unknown" ? "" : g.territory); setView("table"); setPage(0); }}
-                    className="pt-2 text-xs font-medium text-blue-600 hover:underline dark:text-blue-400"
-                  >
-                    View all {g.accounts.length} firms →
-                  </button>
-                ) : null}
-              </div>
-            </Card>
-          ))}
-        </div>
+        /* Interactive US Map + Customer Clusters + Field Visit Scheduler */
+        <CsMapView accounts={rows} />
       ) : (
         /* Responsive Cards view */
         <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
