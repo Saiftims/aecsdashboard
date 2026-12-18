@@ -7,6 +7,7 @@
  * Routine runs ask each form only for leads newer than the last successful
  * run (with a day of overlap); `full` re-reads everything Meta still holds.
  * Upserts are keyed on Meta's leadgen id, so re-reading is idempotent. */
+import { createHash } from "node:crypto";
 import {
   ASSOC, hsAssociations, hsCreateObject, hsRequest, hsUpdateProperties, type HsObject,
 } from "@/lib/hubspot/client";
@@ -17,7 +18,7 @@ import {
   readCreatives, type MetaCreative, type MetaLead,
 } from "@/lib/meta/client";
 import { isInHouseCampaign, saidNoToPersonalInjury } from "@/lib/meta/campaigns";
-import { loadMetaSheetRows, normName } from "@/lib/meta-leads";
+import { loadMetaSheetRows, normName, type MetaSheetRow } from "@/lib/meta-leads";
 import { must, supabaseService } from "@/lib/supabase/server";
 
 /** Ahmad "Alex" Qoqazeh - every new Meta lead is his (owner, 2026-10-13). */
@@ -92,6 +93,71 @@ export async function announceOnSlack(args: {
 
 /** When the HubSpot push went live; submissions before it are never pushed. */
 const PUSH_SINCE = "2026-10-13T15:00:00Z";
+/** Earliest timestamp the FlyTech sheet fallback will ingest (just before the
+ * Dec 13 2026 Meta token expiry) so historical pre-outage rows are never
+ * re-announced when falling back to the sheet. */
+const SHEET_FALLBACK_SINCE = "2026-12-13T21:00:00Z";
+const FALLBACK_DEDUPE_MS = 36 * 3_600_000;
+
+/** Build idempotent `meta_leads` rows from FlyTech's Google Sheet Form tab
+ * whenever Meta's Graph API cannot be read (e.g. expired `META_ACCESS_TOKEN`),
+ * skipping any lead already stored in `meta_leads` for the same email within
+ * +/-36 hours. */
+export function sheetRowsToFallbackMetaLeads(
+  sheet: MetaSheetRow[],
+  existing: { leadgen_id: string; email: string | null; created_time: string }[],
+  sinceIso: string = SHEET_FALLBACK_SINCE,
+  nowIso: string = new Date().toISOString(),
+): Record<string, unknown>[] {
+  const sinceMs = Date.parse(sinceIso);
+  const existingByEmail = new Map<string, number[]>();
+  for (const e of existing) {
+    const em = (e.email ?? "").trim().toLowerCase();
+    const t = Date.parse(e.created_time);
+    if (!em || Number.isNaN(t)) continue;
+    existingByEmail.set(em, [...(existingByEmail.get(em) ?? []), t]);
+  }
+  const out: Record<string, unknown>[] = [];
+  const seenIds = new Set<string>();
+  for (const r of sheet) {
+    if (r.tab !== "form") continue;
+    const email = (r.email ?? "").trim().toLowerCase();
+    if (!email || !r.at) continue;
+    const t = Date.parse(r.at);
+    if (Number.isNaN(t) || t < sinceMs) continue;
+    const prevTimes = existingByEmail.get(email) ?? [];
+    if (prevTimes.some((pt) => Math.abs(pt - t) <= FALLBACK_DEDUPE_MS)) continue;
+    const digest = createHash("sha256").update(`${email}|${r.at}`).digest("hex").slice(0, 24);
+    const leadgenId = `sheet_${digest}`;
+    if (seenIds.has(leadgenId)) continue;
+    seenIds.add(leadgenId);
+    existingByEmail.set(email, [...prevTimes, t]);
+    const answers: Record<string, string> = {};
+    if (r.firmType) answers.firm_type = r.firmType;
+    out.push({
+      leadgen_id: leadgenId,
+      created_time: r.at,
+      form_id: "flytech_sheet",
+      form_name: r.formName || "FlyTech Sheet (Meta fallback)",
+      page_id: process.env.META_PAGE_ID?.trim() || "852956741232072",
+      ad_id: null,
+      ad_name: r.adName || null,
+      adset_name: r.adSetName || null,
+      campaign_id: null,
+      campaign_name: "FlyTech_Leads",
+      platform: r.platform || "fb",
+      is_organic: false,
+      full_name: r.name || null,
+      email,
+      phone: r.phone || null,
+      company: r.company || null,
+      answers,
+      is_test: false,
+      synced_at: nowIso,
+    });
+  }
+  return out;
+}
 
 /** First day the ad account spent anything (Insights `maximum` range). */
 const SPEND_SINCE = "2026-05-01";
@@ -190,12 +256,13 @@ const field = (l: MetaLead, ...names: string[]) => {
 export async function syncMetaLeads(sinceMs?: number) {
   const sb = supabaseService();
   const stats = {
-    forms: 0, fetched: 0, upserted: 0, test: 0,
+    forms: 0, fetched: 0, upserted: 0, test: 0, sheetFallbackAdded: 0,
     pushed: 0, contactsCreated: 0, dealsCreated: 0, repeats: 0, pushErrors: 0, slacked: 0, promoted: 0,
   };
-  // Read Meta. A failure here (typically an expired token) must not stop the
-  // HubSpot push of anything already fetched; it is re-thrown at the end so
-  // the run still records the error.
+  // Read Meta. A failure here (typically an expired token) falls back to
+  // FlyTech's Google Sheet so MQL deals and #sales Slack pings keep flowing
+  // within 60 seconds; the Meta error is still re-thrown at the end so /health
+  // keeps flagging the expired token until it is replaced.
   let metaError: unknown = null;
   const rows: Record<string, unknown>[] = [];
   try {
@@ -203,6 +270,27 @@ export async function syncMetaLeads(sinceMs?: number) {
   } catch (e) {
     metaError = e;
   }
+
+  // The FlyTech sheet says whether a lead has been qualified (form tab) or
+  // booked a demo (booking tab); either puts a new deal in MQL. Also serves as
+  // the live ingestion fallback while Meta's Graph API token is down.
+  const sheet = await loadMetaSheetRows({ noStore: true });
+
+  if (metaError && sheet) {
+    const lookbackIso = new Date(
+      Math.max(Date.parse(SHEET_FALLBACK_SINCE) - FALLBACK_DEDUPE_MS, Date.now() - 30 * 86400000),
+    ).toISOString();
+    const { data: existing } = await sb.from("meta_leads")
+      .select("leadgen_id, email, created_time")
+      .gte("created_time", lookbackIso);
+    const fallbackRows = sheetRowsToFallbackMetaLeads(
+      sheet,
+      (existing ?? []) as { leadgen_id: string; email: string | null; created_time: string }[],
+    );
+    rows.push(...fallbackRows);
+    stats.sheetFallbackAdded = fallbackRows.length;
+  }
+
   for (let i = 0; i < rows.length; i += 500) {
     // Never touch the hubspot_* columns here: a re-read of an already-pushed
     // lead must not reset its push state.
@@ -224,10 +312,22 @@ export async function syncMetaLeads(sinceMs?: number) {
     .select("leadgen_id, created_time, form_name, ad_name, adset_name, campaign_name, full_name, email, phone, company, answers")
     .is("hubspot_pushed_at", null).eq("is_test", false)
     .order("created_time", { ascending: true }).limit(40);
-  // The FlyTech sheet says whether a lead has been qualified (form tab) or
-  // booked a demo (booking tab); either puts a new deal in MQL. Read once per
-  // run. Null = sheet unreadable, in which case nobody is promoted this run.
-  const sheet = await loadMetaSheetRows();
+  // If Meta API comes back after a sheet-fallback window, avoid double-pushing
+  // or double-pinging any lead whose `sheet_*` twin was already pushed.
+  const { data: pushedSheetRows } = await sb.from("meta_leads")
+    .select("leadgen_id, email, created_time, hubspot_contact_id, hubspot_deal_id")
+    .like("leadgen_id", "sheet_%").not("hubspot_pushed_at", "is", null)
+    .gte("created_time", new Date(Date.now() - 30 * 86400000).toISOString());
+  const sheetTwinFor = (lead: PendingLead) => {
+    if (lead.leadgen_id.startsWith("sheet_")) return null;
+    const em = (lead.email ?? "").trim().toLowerCase();
+    const t = Date.parse(lead.created_time);
+    if (!em || Number.isNaN(t)) return null;
+    return ((pushedSheetRows ?? []) as {
+      leadgen_id: string; email: string | null; created_time: string;
+      hubspot_contact_id: string | null; hubspot_deal_id: string | null;
+    }[]).find((s) => (s.email ?? "").toLowerCase() === em && Math.abs(Date.parse(s.created_time) - t) <= FALLBACK_DEDUPE_MS) ?? null;
+  };
   const qualifiedVia = (lead: { email: string | null; full_name: string | null }): string | null => {
     if (!sheet) return null;
     const keys = [(lead.email ?? "").toLowerCase(), normName(lead.full_name)].filter(Boolean);
@@ -235,6 +335,16 @@ export async function syncMetaLeads(sinceMs?: number) {
     return hit("booking") ? "booked a demo" : hit("form") ? "on the FlyTech sheet" : null;
   };
   for (const lead of (pending ?? []) as PendingLead[]) {
+    const twin = sheetTwinFor(lead);
+    if (twin) {
+      await must(`meta_leads dedupe sheet twin ${lead.leadgen_id}`, sb.from("meta_leads").update({
+        hubspot_contact_id: twin.hubspot_contact_id,
+        hubspot_deal_id: twin.hubspot_deal_id,
+        hubspot_pushed_at: new Date().toISOString(),
+        hubspot_push_note: `already pushed via FlyTech sheet fallback (${twin.leadgen_id})`,
+      }).eq("leadgen_id", lead.leadgen_id));
+      continue;
+    }
     // In-house leads never wait for the sheet, and are decided even when the
     // sheet cannot be read.
     const inHouse = isInHouseCampaign(lead.campaign_name);
