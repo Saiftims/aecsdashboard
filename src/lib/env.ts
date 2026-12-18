@@ -94,6 +94,14 @@ export const env = {
   /** Mercury API token, read-only, `secret-token:` prefix included. Unset, the
    * Executive page simply has no Finance section. */
   mercuryApiKey: () => clean("MERCURY_API_KEY"),
+  /** OpenAI API key for GPT-Live-1.2 voice agent sessions (`POST /v1/live/sessions`). */
+  openaiApiKey: () => clean("OPENAI_API_KEY"),
+  /** Recall.ai API key for dispatching interactive Google Meet voice bots. */
+  recallApiKey: () => clean("RECALL_API_KEY"),
+  /** Recall.ai API region (e.g. `us-west-2`, `us-east-1`, `eu-central-1`). */
+  recallRegion: () => clean("RECALL_REGION") || "us-west-2",
+  /** Public base URL of this dashboard deployment (used for Recall bot webpage URLs). */
+  appBaseUrl: () => clean("APP_BASE_URL") || "https://gtm-dashboard-fawn.vercel.app",
   /** True on Vercel (build and runtime, every environment). */
   isVercel: () => Boolean(clean("VERCEL")),
 };
