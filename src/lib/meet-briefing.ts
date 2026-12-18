@@ -7,7 +7,7 @@ import { marketingReport } from "@/lib/marketing";
 
 interface DealRow {
   hubspot_id: string;
-  deal_name: string | null;
+  name: string | null;
   stage: string | null;
   properties: Record<string, unknown> | null;
 }
@@ -111,7 +111,7 @@ export function computeDemoPulse(deals: DealRow[], now = new Date()): DemoPulseS
 
   for (const d of deals) {
     const props = d.properties ?? {};
-    const name = (d.deal_name || d.hubspot_id).trim();
+    const name = (d.name || d.hubspot_id).trim();
     const completed = String(props.sw_demo_completed ?? "").toLowerCase() === "true";
     const outcome = String(props.sw_demo_outcome ?? "").toLowerCase();
     const demoDateRaw = typeof props.sw_demo_date === "string" ? props.sw_demo_date.trim() : "";
@@ -181,7 +181,7 @@ export function computeDemoPulse(deals: DealRow[], now = new Date()): DemoPulseS
 /** Fast pure-Supabase weekly demos + case pulse (no external HubSpot/Sheet HTTP calls). */
 export async function loadWeeklyDemosAndPulse(now = new Date()) {
   const [deals, cases] = await Promise.all([
-    selectAll<DealRow>("deals", "hubspot_id, deal_name, stage, properties", "hubspot_id"),
+    selectAll<DealRow>("deals", "hubspot_id, name, stage, properties", "hubspot_id"),
     selectAll<CaseRow>("cases", "case_id, submitted_date", "case_id"),
   ]);
   const demos = computeDemoPulse(deals, now);

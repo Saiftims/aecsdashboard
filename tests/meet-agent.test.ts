@@ -161,7 +161,7 @@ describe("computeDemoPulse", () => {
     const deals = [
       {
         hubspot_id: "1",
-        deal_name: "Alpha Law",
+        name: "Alpha Law",
         stage: "demo_completed",
         properties: {
           sw_demo_completed: "true",
@@ -171,7 +171,7 @@ describe("computeDemoPulse", () => {
       },
       {
         hubspot_id: "2",
-        deal_name: "Beta Injury",
+        name: "Beta Injury",
         stage: "demo_scheduled",
         properties: {
           sw_demo_completed: "false",
@@ -182,7 +182,7 @@ describe("computeDemoPulse", () => {
       },
       {
         hubspot_id: "3",
-        deal_name: "Gamma Trial",
+        name: "Gamma Trial",
         stage: "demo_scheduled",
         properties: {
           sw_demo_date: "2026-12-19",
@@ -191,7 +191,7 @@ describe("computeDemoPulse", () => {
       },
       {
         hubspot_id: "4",
-        deal_name: "Delta Firm",
+        name: "Delta Firm",
         stage: "demo_completed",
         properties: {
           sw_demo_completed: "true",
@@ -201,7 +201,7 @@ describe("computeDemoPulse", () => {
       },
       {
         hubspot_id: "5",
-        deal_name: "Nov Firm",
+        name: "Nov Firm",
         stage: "demo_completed",
         properties: {
           sw_demo_completed: "true",
