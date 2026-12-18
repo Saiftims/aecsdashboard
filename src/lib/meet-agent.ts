@@ -25,7 +25,7 @@ export const MEET_AGENT_PERSONAS: Record<string, MeetAgentPersona> = {
     id: "newton",
     botName: "Newton (Silent Witness AI)",
     roleLabel: "AI Teammate",
-    voice: "marin",
+    voice: "cedar",
     speechEagerness: "medium",
     instructions: [
       "You are Newton, Silent Witness's real-time AI teammate in a live Google Meet call.",

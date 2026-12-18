@@ -12,18 +12,20 @@ interface Props {
 type AgentState = "connecting" | "listening" | "speaking" | "ended" | "error";
 
 const VIDEO_IDLE_DETACH_MS = 20_000;
+const CANVAS_W = 480;
+const CANVAS_H = 270;
 
 /**
  * Headless bot webpage rendered inside Recall.ai's Google Meet Chromium bot
  * (`output_media.camera.kind = "webpage"`).
  *
- * 1. Requests `getUserMedia({ audio: true })`, which Recall automatically grants
- *    with the mixed meeting audio (excluding this bot's own playback).
- * 2. When `videoRelayWsUrl` is configured, negotiates a `sendonly` H.264 video
- *    transceiver and feeds Recall's live `video_separate_png` frames (screenshare
- *    or webcam) onto an offscreen canvas -> WebRTC video track into `gpt-live-1.2`.
- * 3. Plays OpenAI's remote audio track through `<audio autoplay>` straight into
- *    Google Meet and renders Newton's visual avatar tile.
+ * Audio-quality design for Recall's `web_4_core` Linux Chromium container:
+ * - No `AudioContext` tap on the remote WebRTC `<audio>` track (avoids Chromium's
+ *   buffer resampling/slurring bug on WebRTC remote tracks).
+ * - Disables redundant browser mic DSP (`echoCancellation/noiseSuppression/AGC: false`)
+ *   because Recall already delivers clean mixed meeting audio excluding bot playback.
+ * - Caps video canvas stream to 1 fps at 480x270 (<=250 kbps) so H.264 encoding never
+ *   starves WebRTC Opus audio decoding.
  */
 export function MeetAgentClient({ token, botName, roleLabel, videoRelayWsUrl }: Props) {
   const audioRef = useRef<HTMLAudioElement | null>(null);
@@ -37,8 +39,6 @@ export function MeetAgentClient({ token, botName, roleLabel, videoRelayWsUrl }: 
     let pc: RTCPeerConnection | null = null;
     let micStream: MediaStream | null = null;
     let dc: RTCDataChannel | null = null;
-    let analyserTimer: ReturnType<typeof setInterval> | null = null;
-    let audioCtx: AudioContext | null = null;
     let videoWs: WebSocket | null = null;
     let videoReconnectTimer: ReturnType<typeof setTimeout> | null = null;
     let videoIdleTimer: ReturnType<typeof setTimeout> | null = null;
@@ -46,10 +46,6 @@ export function MeetAgentClient({ token, botName, roleLabel, videoRelayWsUrl }: 
     let videoTrackAttached = false;
 
     function cleanup() {
-      if (analyserTimer) {
-        clearInterval(analyserTimer);
-        analyserTimer = null;
-      }
       if (videoReconnectTimer) {
         clearTimeout(videoReconnectTimer);
         videoReconnectTimer = null;
@@ -67,10 +63,6 @@ export function MeetAgentClient({ token, botName, roleLabel, videoRelayWsUrl }: 
       if (canvasStream) {
         for (const t of canvasStream.getTracks()) t.stop();
         canvasStream = null;
-      }
-      if (audioCtx) {
-        audioCtx.close().catch(() => {});
-        audioCtx = null;
       }
       if (dc) {
         try {
@@ -95,11 +87,13 @@ export function MeetAgentClient({ token, botName, roleLabel, videoRelayWsUrl }: 
         setState("connecting");
         setDetail("Connecting to meeting audio...");
 
+        // Recall's virtual meeting mic is already echo-free and mixed; disable
+        // Chromium's software DSP so it doesn't distort or add latency.
         micStream = await navigator.mediaDevices.getUserMedia({
           audio: {
-            echoCancellation: true,
-            noiseSuppression: true,
-            autoGainControl: true,
+            echoCancellation: false,
+            noiseSuppression: false,
+            autoGainControl: false,
           },
         });
         if (closed) {
@@ -117,30 +111,6 @@ export function MeetAgentClient({ token, botName, roleLabel, videoRelayWsUrl }: 
           el.play().catch(() => {
             setNeedsClick(true);
           });
-
-          try {
-            audioCtx = new AudioContext();
-            const src = audioCtx.createMediaStreamSource(remoteStream);
-            const analyser = audioCtx.createAnalyser();
-            analyser.fftSize = 256;
-            src.connect(analyser);
-            const buf = new Uint8Array(analyser.frequencyBinCount);
-            analyserTimer = setInterval(() => {
-              analyser.getByteTimeDomainData(buf);
-              let sum = 0;
-              for (let i = 0; i < buf.length; i++) {
-                const v = (buf[i] - 128) / 128;
-                sum += v * v;
-              }
-              const rms = Math.sqrt(sum / buf.length);
-              setState((prev) => {
-                if (prev === "ended" || prev === "error") return prev;
-                return rms > 0.015 ? "speaking" : "listening";
-              });
-            }, 120);
-          } catch {
-            // Cosmetic energy meter; safe to ignore.
-          }
         };
 
         pc.onconnectionstatechange = () => {
@@ -155,7 +125,6 @@ export function MeetAgentClient({ token, botName, roleLabel, videoRelayWsUrl }: 
           pc.addTrack(track, micStream);
         }
 
-        // Negotiate sendonly video with H.264 prioritized when the video relay is enabled.
         let videoTransceiver: RTCRtpTransceiver | null = null;
         if (videoRelayWsUrl) {
           videoTransceiver = pc.addTransceiver("video", { direction: "sendonly" });
@@ -181,16 +150,21 @@ export function MeetAgentClient({ token, botName, roleLabel, videoRelayWsUrl }: 
               session?: { id?: string };
               error?: { message?: string };
             };
-            if (msg.type === "session.started") {
+            const t = msg.type || "";
+            if (t === "session.started") {
               setState("listening");
               setDetail("Live · Listening");
-            } else if (msg.type === "session.closed") {
+            } else if (t === "session.closed") {
               setState("ended");
               setDetail("Session ended");
               cleanup();
-            } else if (msg.type === "error") {
+            } else if (t === "error") {
               setState("error");
               setDetail(msg.error?.message || "Live session error");
+            } else if (t.includes("output_audio") && (t.includes("started") || t.includes("delta"))) {
+              setState("speaking");
+            } else if (t.includes("output_audio") && (t.includes("done") || t.includes("stopped") || t.includes("ended"))) {
+              setState("listening");
             }
           } catch {
             // Ignore non-JSON frames.
@@ -244,12 +218,10 @@ export function MeetAgentClient({ token, botName, roleLabel, videoRelayWsUrl }: 
         setState("listening");
         setDetail("Live · Listening");
 
-        // Start receiving live meeting video frames from the Fly.io relay and pushing
-        // them onto the GPT-Live-1.2 WebRTC video track.
         if (videoRelayWsUrl && videoTransceiver) {
           const canvas = document.createElement("canvas");
-          canvas.width = 640;
-          canvas.height = 360;
+          canvas.width = CANVAS_W;
+          canvas.height = CANVAS_H;
           const ctx2d = canvas.getContext("2d");
           if (ctx2d) {
             ctx2d.fillStyle = "#000000";
@@ -258,10 +230,19 @@ export function MeetAgentClient({ token, botName, roleLabel, videoRelayWsUrl }: 
 
           const attachTrack = async () => {
             if (videoTrackAttached || closed || !videoTransceiver) return;
-            canvasStream = canvas.captureStream(2);
+            canvasStream = canvas.captureStream(1);
             const track = canvasStream.getVideoTracks()[0];
             if (track) {
               await videoTransceiver.sender.replaceTrack(track);
+              // Cap video bitrate/fps so H.264 never competes with Opus audio on web_4_core.
+              try {
+                const params = videoTransceiver.sender.getParameters();
+                if (params.encodings && params.encodings.length > 0) {
+                  params.encodings[0].maxBitrate = 250_000;
+                  params.encodings[0].maxFramerate = 1;
+                  await videoTransceiver.sender.setParameters(params);
+                }
+              } catch {}
               videoTrackAttached = true;
             }
           };
@@ -304,18 +285,17 @@ export function MeetAgentClient({ token, botName, roleLabel, videoRelayWsUrl }: 
                   const h = img.height * scale;
                   ctx2d.drawImage(img, (canvas.width - w) / 2, (canvas.height - h) / 2, w, h);
 
-                  // Stamp participant + feed kind so GPT-Live-1.2 knows who/what it sees.
                   const label =
                     msg.kind === "screenshare"
                       ? `${msg.participant || "Participant"} · Screen`
                       : msg.participant || "Participant";
-                  ctx2d.font = "600 14px sans-serif";
-                  const padX = 8;
+                  ctx2d.font = "600 12px sans-serif";
+                  const padX = 6;
                   const textW = ctx2d.measureText(label).width;
                   ctx2d.fillStyle = "rgba(0,0,0,0.65)";
-                  ctx2d.fillRect(10, 10, textW + padX * 2, 24);
+                  ctx2d.fillRect(8, 8, textW + padX * 2, 20);
                   ctx2d.fillStyle = "#ffffff";
-                  ctx2d.fillText(label, 10 + padX, 27);
+                  ctx2d.fillText(label, 8 + padX, 22);
 
                   setVisionLabel(label);
                   attachTrack().catch(() => {});
@@ -361,7 +341,7 @@ export function MeetAgentClient({ token, botName, roleLabel, videoRelayWsUrl }: 
         ? "ring-2 ring-sky-400/60"
         : state === "error"
           ? "ring-2 ring-rose-500/70"
-          : "ring-2 ring-zinc-600/60 animate-pulse";
+          : "ring-2 ring-zinc-600/60";
 
   const statusColor =
     state === "speaking"
