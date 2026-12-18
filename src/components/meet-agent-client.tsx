@@ -15,7 +15,8 @@ type AgentState = "connecting" | "listening" | "thinking" | "speaking" | "ended"
 const VIDEO_IDLE_DETACH_MS = 25_000;
 const CANVAS_W = 320;
 const CANVAS_H = 180;
-const DELEGATION_DEBOUNCE_MS = 180;
+const DELEGATION_DEBOUNCE_MS = 100;
+const BRIEFING_REFRESH_MS = 5 * 60_000;
 const MAX_TRANSCRIPT_TURNS = 20;
 
 interface CanvasCaptureTrack extends MediaStreamTrack {
@@ -83,6 +84,35 @@ export function MeetAgentClient({ token, botName, roleLabel, videoRelayWsUrl }: 
     let pendingAssistant = "";
     const handledDelegations = new Set<string>();
     const activeTimers = new Set<ReturnType<typeof setTimeout>>();
+    let briefingLoaded = false;
+
+    async function injectLiveBriefing() {
+      if (closed) return;
+      try {
+        const res = await fetch("/api/meet-agent/briefing", {
+          method: "GET",
+          headers: { Authorization: `Bearer ${token}` },
+        });
+        if (!res.ok || closed) return;
+        const data = (await res.json()) as { chunks?: string[] };
+        for (const chunk of data.chunks ?? []) {
+          if (chunk && !closed) {
+            sendEvent({
+              type: "session.thinking.append",
+              delegation_id: null,
+              content: chunk,
+            });
+          }
+        }
+      } catch {
+        // Non-fatal: delegation backend can still answer any question on demand.
+      }
+      if (!closed) {
+        setTimer(() => {
+          injectLiveBriefing().catch(() => {});
+        }, BRIEFING_REFRESH_MS);
+      }
+    }
 
     function setTimer(fn: () => void, ms: number): ReturnType<typeof setTimeout> {
       const id = setTimeout(() => {
@@ -328,6 +358,10 @@ export function MeetAgentClient({ token, botName, roleLabel, videoRelayWsUrl }: 
             if (t === "session.started") {
               setState("listening");
               setDetail("Live · GTM Data Ready");
+              if (!briefingLoaded) {
+                briefingLoaded = true;
+                injectLiveBriefing().catch(() => {});
+              }
             } else if (t === "session.closed") {
               setState("ended");
               setDetail("Session ended");

@@ -13,6 +13,7 @@ import {
   sanitizeCommentaryForSpeech,
   verifyMeetAgentToken,
 } from "@/lib/meet-agent";
+import { computeDemoPulse } from "@/lib/meet-briefing";
 
 describe("meet-agent tokens", () => {
   const secret = "test-secret-key-123";
@@ -109,7 +110,7 @@ describe("payload builders", () => {
     const body = buildOpenAiLiveSessionPayload({ sdp: "v=0\r\n...", persona });
     expect(body.session.model).toBe(DEFAULT_LIVE_MODEL);
     expect(body.session.model).toBe("gpt-live-1.2");
-    expect(body.session.delegation).toEqual({ type: "client", acknowledgement_delay_ms: 800 });
+    expect(body.session.delegation).toEqual({ type: "client", acknowledgement_delay_ms: 400 });
     expect(body.session.audio.output.voice).toBe("cedar");
     expect(body.session.speech_eagerness).toBe("low");
     expect(body.transport).toEqual({ type: "webrtc", sdp: "v=0\r\n..." });
@@ -150,5 +151,75 @@ describe("client delegation helpers", () => {
     expect(split.commentary.length).toBeLessThanOrEqual(200);
     expect(split.commentary.endsWith(".")).toBe(true);
     expect(split.background).toBeTruthy();
+  });
+});
+
+describe("computeDemoPulse", () => {
+  it("computes this-week, last-7d, MTD, and last-month demos run, booked, no-shows, and upcoming", () => {
+    // Friday Dec 18, 2026 23:00 UTC = Friday Dec 18, 2026 15:00 PT (week started Mon Dec 14)
+    const now = new Date("2026-12-18T23:00:00Z");
+    const deals = [
+      {
+        hubspot_id: "1",
+        deal_name: "Alpha Law",
+        stage: "demo_completed",
+        properties: {
+          sw_demo_completed: "true",
+          sw_demo_date: "2026-12-16",
+          sw_demo_booked_at: "2026-12-14T18:00:00Z",
+        },
+      },
+      {
+        hubspot_id: "2",
+        deal_name: "Beta Injury",
+        stage: "demo_scheduled",
+        properties: {
+          sw_demo_completed: "false",
+          sw_demo_outcome: "no_show",
+          sw_demo_date: "2026-12-17",
+          sw_demo_booked_at: "2026-12-15T18:00:00Z",
+        },
+      },
+      {
+        hubspot_id: "3",
+        deal_name: "Gamma Trial",
+        stage: "demo_scheduled",
+        properties: {
+          sw_demo_date: "2026-12-19",
+          sw_demo_booked_at: "2026-12-17T19:00:00Z",
+        },
+      },
+      {
+        hubspot_id: "4",
+        deal_name: "Delta Firm",
+        stage: "demo_completed",
+        properties: {
+          sw_demo_completed: "true",
+          sw_demo_date: "2026-12-12",
+          sw_demo_booked_at: "2026-12-10T18:00:00Z",
+        },
+      },
+      {
+        hubspot_id: "5",
+        deal_name: "Nov Firm",
+        stage: "demo_completed",
+        properties: {
+          sw_demo_completed: "true",
+          sw_demo_date: "2026-11-20",
+          sw_demo_booked_at: "2026-11-18T18:00:00Z",
+        },
+      },
+    ];
+    const pulse = computeDemoPulse(deals, now);
+    expect(pulse.todayPt).toBe("2026-12-18");
+    expect(pulse.weekStartPt).toBe("2026-12-14");
+    expect(pulse.thisWeek.demosRun).toBe(1);
+    expect(pulse.thisWeek.demosRunDeals).toEqual(["Alpha Law"]);
+    expect(pulse.thisWeek.noShows).toBe(1);
+    expect(pulse.thisWeek.demosBooked).toBe(3);
+    expect(pulse.thisWeek.upcomingRestOfWeek).toBe(1);
+    expect(pulse.last7Days.demosRun).toBe(2);
+    expect(pulse.thisMonth.demosRun).toBe(2);
+    expect(pulse.lastMonth.demosRun).toBe(1);
   });
 });

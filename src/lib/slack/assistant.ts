@@ -36,6 +36,7 @@ import { systemHealth } from "@/lib/system-health";
 import { loadSettings, monthlyTargetsFor } from "@/lib/settings";
 import { csPortfolio } from "@/lib/cs-portfolio";
 import { formatPageContextForPrompt, type WebPageContext } from "@/lib/chat-context";
+import { loadWeeklyDemosAndPulse } from "@/lib/meet-briefing";
 
 function monthKeyFromIndex(idx: number): string {
   const y = Math.floor(idx / 12);
@@ -100,6 +101,7 @@ const TOOLS = [
         view: {
           type: "string",
           enum: [
+            "weekly_demos_and_pulse",
             "revenue",
             "executive_summary",
             "unit_economics",
@@ -108,7 +110,7 @@ const TOOLS = [
             "finance",
             "system_health",
           ],
-          description: "Which GTM Dashboard section to read: 'revenue' (MTD & monthly Stripe gross + modelled revenue, sub vs trans, live MRR/ARR, per-firm breakdown), 'executive_summary' (all KPIs, monthly funnel & targets), 'unit_economics' (Blended CAC, Channel CAC, LTV, payback, cohorts, retention), 'activity_and_funnel' (7d rep touches, speed-to-lead, demos/qualified lead, 7d leads), 'marketing' (Meta ads spend/leads/CPL across both accounts), 'finance' (executives only: Mercury cash, normalized burn, runway, income statement & payee drills), 'system_health' (sync feeds, freshness, data traps, Meta token expiry).",
+          description: "Which GTM Dashboard section to read: 'weekly_demos_and_pulse' (FAST Supabase-only: exact demos run, demos booked, no-shows, upcoming demos, and cases for THIS WEEK, last 7d, MTD, and last month — ALWAYS use this first for weekly/MTD demo or case counts!), 'revenue' (MTD & monthly Stripe gross + modelled revenue, sub vs trans, live MRR/ARR, per-firm breakdown), 'executive_summary' (all KPIs, monthly funnel & targets), 'unit_economics' (Blended CAC, Channel CAC, LTV, payback, cohorts, retention), 'activity_and_funnel' (7d rep touches, speed-to-lead, demos/qualified lead, 7d leads), 'marketing' (Meta ads spend/leads/CPL across both accounts), 'finance' (executives only: Mercury cash, normalized burn, runway, income statement & payee drills), 'system_health' (sync feeds, freshness, data traps, Meta token expiry).",
         },
         month: {
           type: "string",
@@ -898,6 +900,10 @@ async function execGetGtmDashboard(
     ? input.month.trim()
     : currentMonthKey;
 
+  if (input.view === "weekly_demos_and_pulse") {
+    return await loadWeeklyDemosAndPulse(now);
+  }
+
   if (input.view === "revenue") {
     const [rev, settings, snap, cos] = await Promise.all([
       monthlyRevenueBreakdown(),
@@ -1149,15 +1155,17 @@ async function execGetGtmDashboard(
   }
 
   if (input.view === "activity_and_funnel") {
-    const [act, speed, perLead, settings] = await Promise.all([
+    const settings = await loadSettings();
+    const [act, speed, perLead, leads, pulse] = await Promise.all([
       activityReport(null),
       speedToLeadReport(7),
       demosPerLeadReport(),
-      loadSettings(),
+      leadsReport(settings.dashboardTimezone),
+      loadWeeklyDemosAndPulse(now),
     ]);
-    const leads = await leadsReport(settings.dashboardTimezone);
     return {
       source: "GTM Dashboard Activity page (last 7 days + 8-week demos/qualified lead)",
+      weekly_demos: pulse.demos,
       activity_7d: {
         totals: act.activityTotals,
         ae_daily_target: settings.aeDailyActivityTarget,
@@ -1620,8 +1628,21 @@ export async function runSlackAssistant(input: AssistantInput): Promise<Assistan
   ];
 
   const toolsUsed: string[] = [];
+  const isVoice = input.channel === "voice";
+  const modelId = isVoice ? "claude-haiku-4-5-20251001" : env.anthropicModel();
+  const maxRounds = isVoice ? 4 : MAX_TOOL_ROUNDS;
 
-  for (let round = 1; round <= MAX_TOOL_ROUNDS; round++) {
+  for (let round = 1; round <= maxRounds; round++) {
+    const bodyPayload: Record<string, unknown> = {
+      model: modelId,
+      max_tokens: isVoice ? 1600 : 10000,
+      system: assistantSystemPrompt(input.channel ?? "slack", input.pageContext),
+      tools: TOOLS,
+      messages,
+    };
+    if (!isVoice) {
+      bodyPayload.output_config = { effort: "low" };
+    }
     const res = await fetch("https://api.anthropic.com/v1/messages", {
       method: "POST",
       headers: {
@@ -1629,15 +1650,8 @@ export async function runSlackAssistant(input: AssistantInput): Promise<Assistan
         "anthropic-version": "2023-06-01",
         "content-type": "application/json",
       },
-      body: JSON.stringify({
-        model: env.anthropicModel(),
-        max_tokens: 10000,
-        output_config: { effort: "low" },
-        system: assistantSystemPrompt(input.channel ?? "slack", input.pageContext),
-        tools: TOOLS,
-        messages,
-      }),
-      signal: AbortSignal.timeout(90_000),
+      body: JSON.stringify(bodyPayload),
+      signal: AbortSignal.timeout(isVoice ? 45_000 : 90_000),
     });
 
     if (!res.ok) {
