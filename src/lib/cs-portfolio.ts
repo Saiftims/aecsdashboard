@@ -91,10 +91,16 @@ export interface CsAccount {
   daysSinceLastTouch: number | null;
   signedUpAt: string | null;
   customerSince: string | null;
-  /** Estimated eligible monthly MVA cases from HubSpot or Read.ai (null = Unknown). */
+  /** Estimated eligible monthly MVA cases from HubSpot, deals, or Read.ai (null = Unknown). */
   estimatedMonthlyCases: number | null;
-  estimatedVolumeSource: "hubspot" | "tier" | "readai" | null;
-  /** Known non-archived contacts at this firm (for multi-user adoption & search). */
+  estimatedVolumeSource: "hubspot" | "deal" | "readai" | "tier" | "caseload" | null;
+  /** Total active caseload on file from HubSpot / Read.ai (when stated). */
+  totalCaseload: number | null;
+  caseloadNotes: string | null;
+  /** Total staff headcount at the firm from HubSpot `numberofemployees` (LLM-enriched when missing). */
+  staffCount: number | null;
+  staffCountSource: "hubspot" | "contacts" | null;
+  /** Known non-archived contacts at this firm (fallback & search). */
   contactCount: number;
   primaryContactName: string | null;
   searchContacts: string[];
@@ -193,15 +199,25 @@ const TIER_MIDPOINT: Record<string, number> = {
 
 export function estimateMonthlyVolume(args: {
   hubspotEstimate?: unknown;
+  dealEstimate?: unknown;
   volumeTier?: unknown;
+  dealVolumeTier?: unknown;
   readAiMva?: unknown;
-}): { volume: number | null; source: "hubspot" | "tier" | "readai" | null } {
+  totalCaseload?: unknown;
+}): { volume: number | null; source: "hubspot" | "deal" | "readai" | "tier" | "caseload" | null } {
   const hsNum = Number(args.hubspotEstimate);
   if (Number.isFinite(hsNum) && hsNum > 0) return { volume: Math.round(hsNum), source: "hubspot" };
   const raNum = Number(args.readAiMva);
   if (Number.isFinite(raNum) && raNum > 0) return { volume: Math.round(raNum), source: "readai" };
-  const tierKey = String(args.volumeTier ?? "").trim().toLowerCase();
+  const dealNum = Number(args.dealEstimate);
+  if (Number.isFinite(dealNum) && dealNum > 0) return { volume: Math.round(dealNum), source: "deal" };
+  const tierKey = String(args.volumeTier ?? args.dealVolumeTier ?? "").trim().toLowerCase();
   if (tierKey && TIER_MIDPOINT[tierKey]) return { volume: TIER_MIDPOINT[tierKey], source: "tier" };
+  const caseload = Number(args.totalCaseload);
+  if (Number.isFinite(caseload) && caseload > 0) {
+    // Average PI matter stays active ~12 months -> active caseload / 12 approximates monthly intake
+    return { volume: Math.max(1, Math.round(caseload / 12)), source: "caseload" };
+  }
   return { volume: null, source: null };
 }
 
@@ -251,6 +267,7 @@ export function computeAccountHealth(args: {
   allowance: number | null;
   cycleProgress: number; // 0.08..1
   activeUsers30d: number;
+  staffCount?: number | null;
   contactCount: number;
   estimatedMonthlyCases: number | null;
   daysSinceLastTouch: number | null;
@@ -320,14 +337,17 @@ export function computeAccountHealth(args: {
     }
   }
 
-  // 3. Multi-user adoption (weight 20)
+  // 3. Multi-user adoption (weight 20) — denominator is total staff at firm (fallback to HubSpot contacts)
   let adoptScore: number | null = null;
-  let adoptNote = "No firm contacts cached for adoption scoring.";
-  if (args.contactCount > 0) {
-    if (args.contactCount <= 2) {
+  let adoptNote = "Firm staff headcount not on file for adoption scoring.";
+  const hasStaffCount = args.staffCount != null && args.staffCount > 0;
+  const adoptDenom = hasStaffCount ? args.staffCount! : args.contactCount;
+  const denomLabel = hasStaffCount ? "total staff" : "known firm contacts";
+  if (adoptDenom > 0) {
+    if (adoptDenom <= 2) {
       if (args.activeUsers30d >= 1) {
         adoptScore = 94;
-        adoptNote = "Small practice with an active submitting user in the last 30d.";
+        adoptNote = `Small practice (${adoptDenom} ${denomLabel}) with an active submitting user in the last 30d.`;
       } else if (args.ageDays >= 30) {
         adoptScore = 48;
         adoptNote = "No active submitting user in the last 30d.";
@@ -335,9 +355,9 @@ export function computeAccountHealth(args: {
         adoptNote = "New small practice — no submission yet.";
       }
     } else {
-      const ratio = args.activeUsers30d / args.contactCount;
+      const ratio = args.activeUsers30d / adoptDenom;
       adoptScore = ratio >= 0.5 ? 94 : ratio >= 0.25 ? 76 : ratio >= 0.1 ? 54 : 30;
-      adoptNote = `${args.activeUsers30d} of ${args.contactCount} firm contacts submitted cases in the last 30d.`;
+      adoptNote = `${args.activeUsers30d} of ${adoptDenom} ${denomLabel} submitted cases in the last 30d.`;
     }
   }
 
@@ -622,6 +642,7 @@ interface DealRow {
   stage: string | null;
   activation_stage: string | null;
   company_hubspot_id: string | null;
+  properties: Record<string, unknown> | null;
 }
 
 interface OwnerRow {
@@ -641,10 +662,21 @@ interface ActivityRow {
 }
 
 interface ReadAiRow {
+  session_id: string;
   hubspot_company_id: string | null;
+  hubspot_deal_id: string | null;
+  status: string | null;
   started_at: string | null;
+  participants: { email?: string | null; name?: string | null }[] | null;
   extracted: Record<string, unknown> | null;
 }
+
+const CONSUMER_EMAIL_DOMAINS = new Set([
+  "gmail.com", "googlemail.com", "yahoo.com", "hotmail.com", "outlook.com",
+  "icloud.com", "aol.com", "me.com", "live.com", "msn.com", "protonmail.com",
+  "proton.me", "comcast.net", "sbcglobal.net", "verizon.net", "att.net",
+  "silentwitness.ai", "das.es",
+]);
 
 const LIVE_SUB_STATUSES = new Set(["active", "trialing", "past_due"]);
 const TOUCH_KINDS = new Set(["call", "email", "meeting", "communication"]);
@@ -677,15 +709,13 @@ export async function csPortfolio(now = new Date()): Promise<CsPortfolioData> {
     ),
     selectAll<SubRow>("stripe_subscriptions", "*", "subscription_id"),
     selectAll<ContactRow>("contacts", "hubspot_id, email, first_name, last_name, company_hubspot_id", "hubspot_id"),
-    selectAll<DealRow>("deals", "hubspot_id, stage, activation_stage, company_hubspot_id", "hubspot_id"),
+    selectAll<DealRow>("deals", "hubspot_id, stage, activation_stage, company_hubspot_id, properties", "hubspot_id"),
     selectAll<OwnerRow>("crm_owners", "owner_id, first_name, last_name, email", "owner_id"),
-    sb.from("readai_meetings")
-      .select("hubspot_company_id, started_at, extracted")
-      .eq("status", "synced")
-      .not("hubspot_company_id", "is", null)
-      .order("started_at", { ascending: false })
-      .limit(1000)
-      .then((r) => (r.data ?? []) as ReadAiRow[]),
+    selectAll<ReadAiRow>(
+      "readai_meetings",
+      "session_id, hubspot_company_id, hubspot_deal_id, status, started_at, participants, extracted",
+      "session_id",
+    ),
     sb.from("activities")
       .select("hubspot_id, kind, company_hubspot_id, occurred_at, subject, outcome")
       .eq("kind", "task")
@@ -739,11 +769,56 @@ export async function csPortfolio(now = new Date()): Promise<CsPortfolioData> {
     contactsByCo.set(c.company_hubspot_id, [...(contactsByCo.get(c.company_hubspot_id) ?? []), c]);
   }
 
-  // Read.ai CMS & MVA volume by company (newest synced call wins)
+  // Deals lookup for deal-level volume estimates & Read.ai deal->company matching
+  const dealToCo = new Map<string, string>();
+  const dealEstimateByCo = new Map<string, number>();
+  const dealTierByCo = new Map<string, string>();
+  for (const d of deals) {
+    if (!d.company_hubspot_id) continue;
+    dealToCo.set(d.hubspot_id, d.company_hubspot_id);
+    const dp = (d.properties ?? {}) as Record<string, unknown>;
+    const est = Number(dp.sw_estimated_monthly_case_volume);
+    if (Number.isFinite(est) && est > 0 && !dealEstimateByCo.has(d.company_hubspot_id)) {
+      dealEstimateByCo.set(d.company_hubspot_id, Math.round(est));
+    }
+    const tier = typeof dp.sw_case_volume_tier === "string" ? dp.sw_case_volume_tier.trim() : "";
+    if (tier && tier.toLowerCase() !== "unknown" && !dealTierByCo.has(d.company_hubspot_id)) {
+      dealTierByCo.set(d.company_hubspot_id, tier);
+    }
+  }
+
+  // Domain -> company lookup for linking Read.ai calls whose hubspot_company_id was left null
+  const domainToCo = new Map<string, string>();
+  for (const c of companies) {
+    const dom = (c.domain ?? "").trim().toLowerCase().replace(/^www\./, "");
+    if (dom && !CONSUMER_EMAIL_DOMAINS.has(dom) && !domainToCo.has(dom)) {
+      domainToCo.set(dom, c.hubspot_id);
+    }
+  }
+
+  // Read.ai CMS, MVA volume & total caseload by company (newest call with data wins)
   const cmsByCo = new Map<string, string>();
   const readAiMvaByCo = new Map<string, number>();
-  for (const r of readaiRows) {
-    const cid = r.hubspot_company_id;
+  const readAiTotalCaseloadByCo = new Map<string, number>();
+  const readAiCaseloadNotesByCo = new Map<string, string>();
+  const sortedReadAi = [...readaiRows]
+    .filter((r) => r.extracted && (r.status === "synced" || r.extracted.is_sales_or_cs_call === true))
+    .sort((a, b) => (b.started_at ?? "").localeCompare(a.started_at ?? ""));
+  for (const r of sortedReadAi) {
+    let cid = r.hubspot_company_id ?? (r.hubspot_deal_id ? dealToCo.get(r.hubspot_deal_id) ?? null : null);
+    if (!cid && Array.isArray(r.participants)) {
+      for (const pt of r.participants) {
+        const em = (pt?.email ?? "").trim().toLowerCase();
+        const at = em.indexOf("@");
+        if (at > 0) {
+          const dom = em.slice(at + 1);
+          if (!CONSUMER_EMAIL_DOMAINS.has(dom)) {
+            const match = domainToCo.get(dom);
+            if (match) { cid = match; break; }
+          }
+        }
+      }
+    }
     if (!cid || !r.extracted) continue;
     if (!cmsByCo.has(cid)) {
       const cms = normalizeCmsLabel(String(r.extracted.case_management_system ?? ""));
@@ -752,6 +827,14 @@ export async function csPortfolio(now = new Date()): Promise<CsPortfolioData> {
     if (!readAiMvaByCo.has(cid)) {
       const mva = Number(r.extracted.mva_cases_per_month);
       if (Number.isFinite(mva) && mva > 0) readAiMvaByCo.set(cid, Math.round(mva));
+    }
+    if (!readAiTotalCaseloadByCo.has(cid)) {
+      const tot = Number(r.extracted.total_caseload);
+      if (Number.isFinite(tot) && tot > 0) readAiTotalCaseloadByCo.set(cid, Math.round(tot));
+    }
+    if (!readAiCaseloadNotesByCo.has(cid)) {
+      const note = typeof r.extracted.caseload_notes === "string" ? r.extracted.caseload_notes.trim() : "";
+      if (note) readAiCaseloadNotesByCo.set(cid, note);
     }
   }
 
@@ -923,10 +1006,28 @@ export async function csPortfolio(now = new Date()): Promise<CsPortfolioData> {
       ?? null;
     if (cms) cmsSet.add(cms);
 
+    const rawEmp = Number(props.numberofemployees ?? props.number_of_employees);
+    const staffCount = Number.isFinite(rawEmp) && rawEmp > 0 ? Math.round(rawEmp) : null;
+    const staffCountSource: CsAccount["staffCountSource"] =
+      staffCount != null ? "hubspot" : coContacts.length > 0 ? "contacts" : null;
+
+    const rawTotalCaseload = Number(props.sw_total_caseload);
+    const totalCaseload =
+      Number.isFinite(rawTotalCaseload) && rawTotalCaseload > 0
+        ? Math.round(rawTotalCaseload)
+        : (readAiTotalCaseloadByCo.get(c.hubspot_id) ?? null);
+    const caseloadNotes =
+      (typeof props.sw_caseload_notes === "string" && props.sw_caseload_notes.trim())
+        ? props.sw_caseload_notes.trim()
+        : (readAiCaseloadNotesByCo.get(c.hubspot_id) ?? null);
+
     const vol = estimateMonthlyVolume({
       hubspotEstimate: props.sw_estimated_monthly_case_volume,
+      dealEstimate: dealEstimateByCo.get(c.hubspot_id),
       volumeTier: props.sw_case_volume_tier,
+      dealVolumeTier: dealTierByCo.get(c.hubspot_id),
       readAiMva: readAiMvaByCo.get(c.hubspot_id),
+      totalCaseload,
     });
 
     const expertCompleted = coCases.some((k) => Boolean(k.expert_review_completed));
@@ -951,6 +1052,7 @@ export async function csPortfolio(now = new Date()): Promise<CsPortfolioData> {
       allowance: monthlyAllowance,
       cycleProgress,
       activeUsers30d: periods["30d"].activeUsers,
+      staffCount,
       contactCount: coContacts.length,
       estimatedMonthlyCases: vol.volume,
       daysSinceLastTouch,
@@ -1060,6 +1162,10 @@ export async function csPortfolio(now = new Date()): Promise<CsPortfolioData> {
       customerSince,
       estimatedMonthlyCases: vol.volume,
       estimatedVolumeSource: vol.source,
+      totalCaseload,
+      caseloadNotes,
+      staffCount,
+      staffCountSource,
       contactCount: coContacts.length,
       primaryContactName,
       searchContacts: coContacts.flatMap((ct) => [

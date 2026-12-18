@@ -25,6 +25,7 @@ const COMPANY_PROPS = [
   "name", "domain", "hubspot_owner_id",
   "sw_internal_firm_id", "sw_customer_status", "sw_cs_owner_id", "sw_ae_owner_id",
   "sw_estimated_monthly_case_volume", "sw_case_volume_tier",
+  "sw_total_caseload", "sw_caseload_notes",
   // Size segment + headcount. Without these the cache can never see a segment
   // a rep changes in HubSpot, so the dashboard would keep serving the stale
   // firm_segment column forever.

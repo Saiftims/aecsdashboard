@@ -57,8 +57,8 @@ const ALL_COLS: { key: ColKey; label: string; numeric?: boolean; tip?: string }[
   { key: "health", label: "Health", tip: "Composite 0–100 score. Insufficient means required inputs are missing and are never scored as zero." },
   { key: "onboarding", label: "Onboarding", numeric: true, tip: "Share of onboarding milestones completed (signup, billing/plan, 1st case, 2nd case, activated)." },
   { key: "usage", label: "Usage", numeric: true, tip: "Cases submitted this billing cycle (against plan allowance) and in the selected date range." },
-  { key: "adoption", label: "Adoption", numeric: true, tip: "Unique active case submitters in the selected period over known firm contacts." },
-  { key: "wallet", label: "Share of wallet", numeric: true, tip: "Verified cases in the period divided by estimated eligible monthly cases. Unknown when firm volume is not on file." },
+  { key: "adoption", label: "Adoption", numeric: true, tip: "Unique active case submitters in the selected period over total staff at the firm (from HubSpot / LLM headcount research)." },
+  { key: "wallet", label: "Share of wallet", numeric: true, tip: "Verified cases in the period divided by estimated monthly MVA cases from Read.ai & HubSpot (or derived from active caseload). Unknown when not on file." },
   { key: "last", label: "Last case", numeric: true, tip: "Days since the last verified case submission." },
   { key: "next", label: "Next action" },
 ];
@@ -113,21 +113,37 @@ function healthTooltip(a: CsAccount): string {
   return `Score ${a.healthScore}/100. ${lows.map((f) => `${f.label}: ${f.note}`).join(" ")}`;
 }
 
+function adoptionDenom(a: CsAccount): { count: number | null; label: string } {
+  if (a.staffCount != null && a.staffCount > 0) {
+    return { count: a.staffCount, label: "total staff at firm" };
+  }
+  if (a.contactCount > 0) {
+    return { count: a.contactCount, label: "known HubSpot contacts (firm headcount not on file)" };
+  }
+  return { count: null, label: "staff count unavailable" };
+}
+
 function walletFor(a: CsAccount, period: CsPeriodId): { rate: number | null; tip: string } {
   if (a.estimatedMonthlyCases == null || a.estimatedMonthlyCases <= 0) {
-    return { rate: null, tip: "Estimated monthly case volume is not on file. Share of wallet is Unknown, not zero." };
+    const note = a.caseloadNotes ? ` Notes: ${a.caseloadNotes}` : "";
+    return { rate: null, tip: `Estimated monthly case volume is not on file. Share of wallet is Unknown, not zero.${note}` };
   }
   const p = a.periods[period];
   const eligible = a.estimatedMonthlyCases * p.months;
   const rate = eligible > 0 ? p.cases / eligible : null;
   const src = a.estimatedVolumeSource === "readai"
     ? "Read.ai call estimate"
-    : a.estimatedVolumeSource === "tier"
-      ? "HubSpot volume tier midpoint"
-      : "HubSpot monthly estimate";
+    : a.estimatedVolumeSource === "deal"
+      ? "HubSpot deal estimate"
+      : a.estimatedVolumeSource === "tier"
+        ? "HubSpot volume tier midpoint"
+        : a.estimatedVolumeSource === "caseload"
+          ? `derived from ${a.totalCaseload ?? "?"} active caseload (~${a.estimatedMonthlyCases}/mo)`
+          : "HubSpot / Read.ai monthly estimate";
+  const note = a.caseloadNotes ? `\n${a.caseloadNotes}` : "";
   return {
     rate,
-    tip: `${p.cases} verified cases / ~${eligible} est. eligible cases (${src}).`,
+    tip: `${p.cases} verified cases / ~${eligible} est. eligible cases (${a.estimatedMonthlyCases}/mo · ${src}).${note}`,
   };
 }
 
@@ -293,8 +309,10 @@ export function CsWorkspace({ data }: { data: CsPortfolioData }) {
           return (av - bv) * dir;
         }
         case "adoption": {
-          const ar = a.contactCount > 0 ? a.periods[period].activeUsers / a.contactCount : -1;
-          const br = b.contactCount > 0 ? b.periods[period].activeUsers / b.contactCount : -1;
+          const ad = adoptionDenom(a).count;
+          const bd = adoptionDenom(b).count;
+          const ar = ad && ad > 0 ? a.periods[period].activeUsers / ad : -1;
+          const br = bd && bd > 0 ? b.periods[period].activeUsers / bd : -1;
           return (ar - br) * dir;
         }
         case "wallet": {
@@ -860,7 +878,8 @@ export function CsWorkspace({ data }: { data: CsPortfolioData }) {
                   const periodAllow = a.monthlyAllowance != null ? Math.round(a.monthlyAllowance * p.months) : null;
                   const cyclePct = a.cycleAllowance ? (a.cycleCases / a.cycleAllowance) * 100 : 0;
                   const periodPct = periodAllow ? (p.cases / periodAllow) * 100 : 0;
-                  const adoptPct = a.contactCount > 0 ? Math.round((p.activeUsers / a.contactCount) * 100) : null;
+                  const adopt = adoptionDenom(a);
+                  const adoptPct = adopt.count && adopt.count > 0 ? Math.round((p.activeUsers / adopt.count) * 100) : null;
                   const wallet = walletFor(a, period);
                   const hm = HEALTH_META[a.healthBucket];
                   const milestoneTip = a.onboardingMilestones
@@ -926,12 +945,12 @@ export function CsWorkspace({ data }: { data: CsPortfolioData }) {
                         className="inline-flex items-center justify-end gap-1.5 whitespace-nowrap text-xs tabular-nums"
                         title={
                           p.activeSubmitterEmails.length
-                            ? `Active submitters (${periodLabel}): ${p.activeSubmitterEmails.join(", ")}`
-                            : `${p.activeUsers} active submitters out of ${a.contactCount} firm contacts in ${periodLabel}.`
+                            ? `${p.activeUsers}/${adopt.count ?? "?"} (${adopt.label}) · Active submitters (${periodLabel}): ${p.activeSubmitterEmails.join(", ")}`
+                            : `${p.activeUsers} active submitters out of ${adopt.count ?? "unknown"} ${adopt.label} in ${periodLabel}.`
                         }
                       >
                         <span className="text-zinc-700 dark:text-zinc-300">
-                          {p.activeUsers}/{a.contactCount || "—"}
+                          {p.activeUsers}/{adopt.count ?? "—"}
                         </span>
                         {adoptPct != null ? <MiniBar pct={adoptPct} className="w-10" /> : null}
                       </span>
@@ -1061,7 +1080,7 @@ export function CsWorkspace({ data }: { data: CsPortfolioData }) {
                     </div>
                     <div>
                       <div className="text-[11px] text-zinc-400">Adoption</div>
-                      <div className="mt-0.5 font-medium tabular-nums">{p.activeUsers}/{a.contactCount || "—"}</div>
+                      <div className="mt-0.5 font-medium tabular-nums">{p.activeUsers}/{adoptionDenom(a).count ?? "—"}</div>
                     </div>
                     <div>
                       <div className="text-[11px] text-zinc-400">Share of wallet</div>

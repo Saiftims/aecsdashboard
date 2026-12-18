@@ -27,10 +27,14 @@ describe("cs-portfolio normalization", () => {
     expect(normalizeCmsLabel("none")).toBeNull();
   });
 
-  it("estimates monthly volume in priority order: HubSpot exact -> Read.ai MVA -> tier midpoint", () => {
+  it("estimates monthly volume in priority order: HubSpot exact -> Read.ai MVA -> Deal -> tier -> total caseload", () => {
     expect(estimateMonthlyVolume({ hubspotEstimate: 30, readAiMva: 12, volumeTier: "1_10" })).toEqual({ volume: 30, source: "hubspot" });
     expect(estimateMonthlyVolume({ hubspotEstimate: "", readAiMva: 15, volumeTier: "1_10" })).toEqual({ volume: 15, source: "readai" });
+    expect(estimateMonthlyVolume({ dealEstimate: 22, volumeTier: "1_10" })).toEqual({ volume: 22, source: "deal" });
     expect(estimateMonthlyVolume({ volumeTier: "26_50" })).toEqual({ volume: 38, source: "tier" });
+    expect(estimateMonthlyVolume({ dealVolumeTier: "11_25" })).toEqual({ volume: 18, source: "tier" });
+    expect(estimateMonthlyVolume({ totalCaseload: 120 })).toEqual({ volume: 10, source: "caseload" });
+    expect(estimateMonthlyVolume({ totalCaseload: 250 })).toEqual({ volume: 21, source: "caseload" });
     expect(estimateMonthlyVolume({})).toEqual({ volume: null, source: null });
   });
 
@@ -106,6 +110,13 @@ describe("computeAccountHealth", () => {
   it("forces pending cancellations and past-due accounts into at risk", () => {
     expect(computeAccountHealth({ ...base, cancelPending: true }).bucket).toBe("risk");
     expect(computeAccountHealth({ ...base, pastDue: true }).bucket).toBe("risk");
+  });
+
+  it("uses total firm staffCount over HubSpot contactCount for adoption scoring", () => {
+    const res = computeAccountHealth({ ...base, activeUsers30d: 2, staffCount: 25, contactCount: 2 });
+    const adopt = res.factors.find((f) => f.key === "adoption")!;
+    expect(adopt.note).toContain("2 of 25 total staff");
+    expect(adopt.score).toBe(30); // 2/25 = 8% (<10%), not 2/2 small-practice 94
   });
 });
 
