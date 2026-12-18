@@ -103,9 +103,14 @@ const createTaskSchema = z.object({
   ownerId: z.string().optional(),
 });
 
+const completeTaskSchema = z.object({
+  action: z.literal("complete_task"),
+  taskId: z.string().min(1),
+});
+
 const schema = z.discriminatedUnion("action", [
   nextStepSchema, stageMoveSchema, activationMoveSchema, logActivitySchema,
-  handoffSubmitSchema, handoffAcceptSchema, createTaskSchema,
+  handoffSubmitSchema, handoffAcceptSchema, createTaskSchema, completeTaskSchema,
 ]);
 
 export async function POST(req: Request) {
@@ -291,6 +296,19 @@ export async function POST(req: Request) {
         hubspot_owner_id: input.ownerId ?? user.hubspot_owner_id ?? "",
       }, assoc);
       objectId = result.id ?? "new";
+      break;
+    }
+    case "complete_task": {
+      objectType = "task";
+      objectId = input.taskId;
+      result = await hsUpdateProperties("tasks", input.taskId, {
+        hs_task_status: "COMPLETED",
+      });
+      if (result.ok) {
+        await sb.from("activities").update({ outcome: "COMPLETED" })
+          .eq("hubspot_id", input.taskId)
+          .eq("kind", "task");
+      }
       break;
     }
   }
