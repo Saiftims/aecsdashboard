@@ -102,6 +102,10 @@ export const env = {
   recallRegion: () => clean("RECALL_REGION") || "us-west-2",
   /** Public base URL of this dashboard deployment (used for Recall bot webpage URLs). */
   appBaseUrl: () => clean("APP_BASE_URL") || "https://gtm-dashboard-fawn.vercel.app",
+  /** Public wss:// base URL of the Fly.io video relay (e.g. `wss://sw-meet-relay.fly.dev`). */
+  meetVideoRelayUrl: () => clean("MEET_VIDEO_RELAY_URL"),
+  /** Shared secret authenticating Recall and bot viewers against the video relay. */
+  meetVideoRelaySecret: () => clean("MEET_VIDEO_RELAY_SECRET"),
   /** True on Vercel (build and runtime, every environment). */
   isVercel: () => Boolean(clean("VERCEL")),
 };

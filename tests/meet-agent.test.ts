@@ -3,6 +3,8 @@ import {
   DEFAULT_LIVE_MODEL,
   buildOpenAiLiveSessionPayload,
   buildRecallBotPayload,
+  buildRecallVideoWsUrl,
+  buildViewerVideoWsUrl,
   createMeetAgentToken,
   normalizeMeetingUrl,
   normalizeSdpOffer,
@@ -59,17 +61,26 @@ describe("normalizeMeetingUrl", () => {
 });
 
 describe("payload builders", () => {
-  it("builds a Recall web_4_core output_media webpage payload", () => {
+  it("builds a Recall web_4_core output_media webpage payload with optional video stream", () => {
+    const videoWsUrl = buildRecallVideoWsUrl("wss://sw-meet-relay.fly.dev/", "room123", "sec");
+    expect(videoWsUrl).toBe("wss://sw-meet-relay.fly.dev/recall/?room=room123&token=sec");
+    expect(buildViewerVideoWsUrl("wss://sw-meet-relay.fly.dev", "room123", "sec")).toBe(
+      "wss://sw-meet-relay.fly.dev/viewer/?room=room123&token=sec",
+    );
+
     const payload = buildRecallBotPayload({
       meetingUrl: "https://meet.google.com/abc-defg-hij",
       agentUrl: "https://gtm-dashboard-fawn.vercel.app/meet-agent?token=tok",
       botName: "Newton (Silent Witness AI)",
+      videoWsUrl,
     });
     expect(payload.variant.google_meet).toBe("web_4_core");
     expect(payload.output_media.camera).toEqual({
       kind: "webpage",
       config: { url: "https://gtm-dashboard-fawn.vercel.app/meet-agent?token=tok" },
     });
+    expect(payload.recording_config?.video_mixed_layout).toBe("gallery_view_v2");
+    expect(payload.recording_config?.realtime_endpoints[0]?.url).toBe(videoWsUrl);
   });
 
   it("builds an OpenAI gpt-live-1.2 WebRTC session payload", () => {

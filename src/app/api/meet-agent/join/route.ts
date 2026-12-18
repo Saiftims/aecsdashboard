@@ -1,6 +1,8 @@
+import crypto from "crypto";
 import { NextRequest, NextResponse } from "next/server";
 import { cronUnauthorized, env } from "@/lib/env";
 import {
+  buildRecallVideoWsUrl,
   createMeetAgentToken,
   createRecallBot,
   getRecallBot,
@@ -38,6 +40,7 @@ export async function POST(req: NextRequest) {
     botName?: string;
     voice?: string;
     speechEagerness?: SpeechEagerness;
+    video?: boolean;
   };
   try {
     body = await req.json();
@@ -59,12 +62,20 @@ export async function POST(req: NextRequest) {
     speechEagerness: body.speechEagerness,
   });
 
+  const relayUrl = env.meetVideoRelayUrl();
+  const relaySecret = env.meetVideoRelaySecret();
+  const videoEnabled = body.video !== false && Boolean(relayUrl && relaySecret);
+  const videoRoom = videoEnabled ? crypto.randomBytes(12).toString("hex") : undefined;
+  const videoWsUrl =
+    videoEnabled && videoRoom ? buildRecallVideoWsUrl(relayUrl, videoRoom, relaySecret) : null;
+
   const token = createMeetAgentToken(
     {
       persona: persona.id,
       botName: persona.botName,
       voice: persona.voice,
       speechEagerness: persona.speechEagerness,
+      videoRoom,
     },
     signingSecret,
   );
@@ -79,6 +90,7 @@ export async function POST(req: NextRequest) {
       meetingUrl,
       agentUrl,
       botName: persona.botName,
+      videoWsUrl,
     });
     const latestStatus = bot.status_changes?.[bot.status_changes.length - 1]?.code ?? "joining";
     return NextResponse.json({
@@ -86,6 +98,7 @@ export async function POST(req: NextRequest) {
       botName: persona.botName,
       persona: persona.id,
       voice: persona.voice,
+      videoEnabled,
       status: latestStatus,
       meetingUrl,
     });

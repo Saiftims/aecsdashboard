@@ -33,7 +33,8 @@ export const MEET_AGENT_PERSONAS: Record<string, MeetAgentPersona> = {
       "Never read markdown, bullet symbols, or long lists aloud.",
       "If someone interrupts you, stop immediately and listen.",
       "When the call starts and someone greets you, introduce yourself briefly as Newton and let them know you're ready to chat.",
-      "Right now you are in Phase 1 voice test mode (before live CRM/dashboard data tools are wired in). If asked for live HubSpot, Stripe, or ad metrics during this test, be honest that live data tools aren't connected yet and will be turned on in the next step.",
+      "You also have live vision: when someone turns on their camera or shares their screen, you receive their live video feed (with their name and whether it's a screen share in the corner). Describe or react to what you see naturally when asked, and if no video frame is active yet, simply say you don't see a camera or screen share yet.",
+      "Right now you are in Phase 1 voice + video test mode (before live CRM/dashboard data tools are wired in). If asked for live HubSpot, Stripe, or ad metrics during this test, be honest that live data tools aren't connected yet and will be turned on in the next step.",
     ].join(" "),
   },
 };
@@ -58,6 +59,7 @@ export interface MeetAgentTokenPayload {
   botName?: string;
   voice?: string;
   speechEagerness?: SpeechEagerness;
+  videoRoom?: string;
   exp: number;
 }
 
@@ -86,6 +88,7 @@ export function createMeetAgentToken(
     ...(payload.botName ? { botName: payload.botName } : {}),
     ...(payload.voice ? { voice: payload.voice } : {}),
     ...(payload.speechEagerness ? { speechEagerness: payload.speechEagerness } : {}),
+    ...(payload.videoRoom ? { videoRoom: payload.videoRoom } : {}),
     exp: Math.floor(nowMs / 1000) + ttlSec,
   };
   const body = base64UrlEncode(JSON.stringify(full));
@@ -138,11 +141,24 @@ export function normalizeMeetingUrl(raw: string | null | undefined): string | nu
   return null;
 }
 
-/** Build the Recall.ai Create Bot request body for an interactive webpage voice agent. */
+/** Build Recall.ai WebSocket receiver URL (with required trailing `/` before `?`). */
+export function buildRecallVideoWsUrl(relayBaseUrl: string, roomId: string, secret: string): string {
+  const base = relayBaseUrl.trim().replace(/\/+$/, "");
+  return `${base}/recall/?room=${encodeURIComponent(roomId)}&token=${encodeURIComponent(secret)}`;
+}
+
+/** Build viewer WebSocket URL for the headless bot webpage. */
+export function buildViewerVideoWsUrl(relayBaseUrl: string, roomId: string, secret: string): string {
+  const base = relayBaseUrl.trim().replace(/\/+$/, "");
+  return `${base}/viewer/?room=${encodeURIComponent(roomId)}&token=${encodeURIComponent(secret)}`;
+}
+
+/** Build the Recall.ai Create Bot request body for an interactive webpage voice (+ optional video) agent. */
 export function buildRecallBotPayload(input: {
   meetingUrl: string;
   agentUrl: string;
   botName: string;
+  videoWsUrl?: string | null;
 }) {
   return {
     meeting_url: input.meetingUrl,
@@ -158,6 +174,21 @@ export function buildRecallBotPayload(input: {
         },
       },
     },
+    ...(input.videoWsUrl
+      ? {
+          recording_config: {
+            video_mixed_layout: "gallery_view_v2",
+            video_separate_png: {},
+            realtime_endpoints: [
+              {
+                type: "websocket",
+                url: input.videoWsUrl,
+                events: ["video_separate_png.data"],
+              },
+            ],
+          },
+        }
+      : {}),
     automatic_leave: {
       waiting_room_timeout: 600,
       noone_joined_timeout: 600,
@@ -213,11 +244,13 @@ export async function createRecallBot(input: {
   meetingUrl: string;
   agentUrl: string;
   botName: string;
+  videoWsUrl?: string | null;
 }): Promise<RecallBotResponse> {
   const payload = buildRecallBotPayload({
     meetingUrl: input.meetingUrl,
     agentUrl: input.agentUrl,
     botName: input.botName,
+    videoWsUrl: input.videoWsUrl,
   });
   const url = `https://${input.region}.recall.ai/api/v1/bot/`;
   const res = await fetch(url, {

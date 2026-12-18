@@ -6,9 +6,12 @@ interface Props {
   token: string;
   botName: string;
   roleLabel: string;
+  videoRelayWsUrl?: string | null;
 }
 
 type AgentState = "connecting" | "listening" | "speaking" | "ended" | "error";
+
+const VIDEO_IDLE_DETACH_MS = 20_000;
 
 /**
  * Headless bot webpage rendered inside Recall.ai's Google Meet Chromium bot
@@ -16,17 +19,17 @@ type AgentState = "connecting" | "listening" | "speaking" | "ended" | "error";
  *
  * 1. Requests `getUserMedia({ audio: true })`, which Recall automatically grants
  *    with the mixed meeting audio (excluding this bot's own playback).
- * 2. Opens a WebRTC PeerConnection + `oai-events` data channel to OpenAI
- *    `gpt-live-1.2` via `/api/meet-agent/session` (keeping OPENAI_API_KEY on
- *    the server).
- * 3. Plays the remote OpenAI audio track through an `<audio autoplay>` element,
- *    which Recall streams directly into Google Meet.
- * 4. Displays a clean visual tile for the bot's camera feed.
+ * 2. When `videoRelayWsUrl` is configured, negotiates a `sendonly` H.264 video
+ *    transceiver and feeds Recall's live `video_separate_png` frames (screenshare
+ *    or webcam) onto an offscreen canvas -> WebRTC video track into `gpt-live-1.2`.
+ * 3. Plays OpenAI's remote audio track through `<audio autoplay>` straight into
+ *    Google Meet and renders Newton's visual avatar tile.
  */
-export function MeetAgentClient({ token, botName, roleLabel }: Props) {
+export function MeetAgentClient({ token, botName, roleLabel, videoRelayWsUrl }: Props) {
   const audioRef = useRef<HTMLAudioElement | null>(null);
   const [state, setState] = useState<AgentState>("connecting");
   const [detail, setDetail] = useState<string>("Joining voice session...");
+  const [visionLabel, setVisionLabel] = useState<string | null>(null);
   const [needsClick, setNeedsClick] = useState<boolean>(false);
 
   useEffect(() => {
@@ -36,11 +39,34 @@ export function MeetAgentClient({ token, botName, roleLabel }: Props) {
     let dc: RTCDataChannel | null = null;
     let analyserTimer: ReturnType<typeof setInterval> | null = null;
     let audioCtx: AudioContext | null = null;
+    let videoWs: WebSocket | null = null;
+    let videoReconnectTimer: ReturnType<typeof setTimeout> | null = null;
+    let videoIdleTimer: ReturnType<typeof setTimeout> | null = null;
+    let canvasStream: MediaStream | null = null;
+    let videoTrackAttached = false;
 
     function cleanup() {
       if (analyserTimer) {
         clearInterval(analyserTimer);
         analyserTimer = null;
+      }
+      if (videoReconnectTimer) {
+        clearTimeout(videoReconnectTimer);
+        videoReconnectTimer = null;
+      }
+      if (videoIdleTimer) {
+        clearTimeout(videoIdleTimer);
+        videoIdleTimer = null;
+      }
+      if (videoWs) {
+        try {
+          videoWs.close();
+        } catch {}
+        videoWs = null;
+      }
+      if (canvasStream) {
+        for (const t of canvasStream.getTracks()) t.stop();
+        canvasStream = null;
       }
       if (audioCtx) {
         audioCtx.close().catch(() => {});
@@ -92,7 +118,6 @@ export function MeetAgentClient({ token, botName, roleLabel }: Props) {
             setNeedsClick(true);
           });
 
-          // Track remote audio energy so the tile pulses when the agent speaks.
           try {
             audioCtx = new AudioContext();
             const src = audioCtx.createMediaStreamSource(remoteStream);
@@ -114,7 +139,7 @@ export function MeetAgentClient({ token, botName, roleLabel }: Props) {
               });
             }, 120);
           } catch {
-            // AudioContext energy meter is purely cosmetic; ignore if unavailable.
+            // Cosmetic energy meter; safe to ignore.
           }
         };
 
@@ -130,11 +155,32 @@ export function MeetAgentClient({ token, botName, roleLabel }: Props) {
           pc.addTrack(track, micStream);
         }
 
-        // OpenAI GPT-Live data channel must be created before createOffer().
+        // Negotiate sendonly video with H.264 prioritized when the video relay is enabled.
+        let videoTransceiver: RTCRtpTransceiver | null = null;
+        if (videoRelayWsUrl) {
+          videoTransceiver = pc.addTransceiver("video", { direction: "sendonly" });
+          try {
+            const caps = RTCRtpSender.getCapabilities?.("video");
+            if (caps?.codecs?.length && typeof videoTransceiver.setCodecPreferences === "function") {
+              const h264 = caps.codecs.filter((c) => c.mimeType.toLowerCase() === "video/h264");
+              const rest = caps.codecs.filter((c) => c.mimeType.toLowerCase() !== "video/h264");
+              if (h264.length > 0) {
+                videoTransceiver.setCodecPreferences([...h264, ...rest]);
+              }
+            }
+          } catch {
+            // Default Chromium SDP already includes H.264.
+          }
+        }
+
         dc = pc.createDataChannel("oai-events");
         dc.onmessage = (ev) => {
           try {
-            const msg = JSON.parse(String(ev.data)) as { type?: string; session?: { id?: string }; error?: { message?: string } };
+            const msg = JSON.parse(String(ev.data)) as {
+              type?: string;
+              session?: { id?: string };
+              error?: { message?: string };
+            };
             if (msg.type === "session.started") {
               setState("listening");
               setDetail("Live · Listening");
@@ -155,7 +201,6 @@ export function MeetAgentClient({ token, botName, roleLabel }: Props) {
         const offer = await pc.createOffer();
         await pc.setLocalDescription(offer);
 
-        // Wait up to 5s for ICE candidates to gather; proceed with gathered SDP on timeout.
         if (pc.iceGatheringState !== "complete") {
           await new Promise<void>((resolve) => {
             const conn = pc!;
@@ -198,6 +243,102 @@ export function MeetAgentClient({ token, botName, roleLabel }: Props) {
         await pc.setRemoteDescription({ type: "answer", sdp: data.sdp });
         setState("listening");
         setDetail("Live · Listening");
+
+        // Start receiving live meeting video frames from the Fly.io relay and pushing
+        // them onto the GPT-Live-1.2 WebRTC video track.
+        if (videoRelayWsUrl && videoTransceiver) {
+          const canvas = document.createElement("canvas");
+          canvas.width = 640;
+          canvas.height = 360;
+          const ctx2d = canvas.getContext("2d");
+          if (ctx2d) {
+            ctx2d.fillStyle = "#000000";
+            ctx2d.fillRect(0, 0, canvas.width, canvas.height);
+          }
+
+          const attachTrack = async () => {
+            if (videoTrackAttached || closed || !videoTransceiver) return;
+            canvasStream = canvas.captureStream(2);
+            const track = canvasStream.getVideoTracks()[0];
+            if (track) {
+              await videoTransceiver.sender.replaceTrack(track);
+              videoTrackAttached = true;
+            }
+          };
+
+          const detachTrack = async () => {
+            if (!videoTrackAttached || !videoTransceiver) return;
+            videoTrackAttached = false;
+            setVisionLabel(null);
+            try {
+              await videoTransceiver.sender.replaceTrack(null);
+            } catch {}
+            if (canvasStream) {
+              for (const t of canvasStream.getTracks()) t.stop();
+              canvasStream = null;
+            }
+          };
+
+          const openRelay = () => {
+            if (closed) return;
+            const ws = new WebSocket(videoRelayWsUrl);
+            videoWs = ws;
+            ws.onmessage = (ev) => {
+              if (closed || !ctx2d) return;
+              try {
+                const msg = JSON.parse(String(ev.data)) as {
+                  type?: string;
+                  kind?: "webcam" | "screenshare";
+                  participant?: string;
+                  png?: string;
+                };
+                if (msg.type !== "frame" || !msg.png) return;
+
+                const img = new Image();
+                img.onload = () => {
+                  if (closed) return;
+                  ctx2d.fillStyle = "#000000";
+                  ctx2d.fillRect(0, 0, canvas.width, canvas.height);
+                  const scale = Math.min(canvas.width / img.width, canvas.height / img.height);
+                  const w = img.width * scale;
+                  const h = img.height * scale;
+                  ctx2d.drawImage(img, (canvas.width - w) / 2, (canvas.height - h) / 2, w, h);
+
+                  // Stamp participant + feed kind so GPT-Live-1.2 knows who/what it sees.
+                  const label =
+                    msg.kind === "screenshare"
+                      ? `${msg.participant || "Participant"} · Screen`
+                      : msg.participant || "Participant";
+                  ctx2d.font = "600 14px sans-serif";
+                  const padX = 8;
+                  const textW = ctx2d.measureText(label).width;
+                  ctx2d.fillStyle = "rgba(0,0,0,0.65)";
+                  ctx2d.fillRect(10, 10, textW + padX * 2, 24);
+                  ctx2d.fillStyle = "#ffffff";
+                  ctx2d.fillText(label, 10 + padX, 27);
+
+                  setVisionLabel(label);
+                  attachTrack().catch(() => {});
+
+                  if (videoIdleTimer) clearTimeout(videoIdleTimer);
+                  videoIdleTimer = setTimeout(() => {
+                    detachTrack().catch(() => {});
+                  }, VIDEO_IDLE_DETACH_MS);
+                };
+                img.src = `data:image/png;base64,${msg.png}`;
+              } catch {
+                // Ignore malformed frame.
+              }
+            };
+            ws.onclose = () => {
+              if (!closed) {
+                videoReconnectTimer = setTimeout(openRelay, 3000);
+              }
+            };
+          };
+
+          openRelay();
+        }
       } catch (err) {
         if (closed) return;
         setState("error");
@@ -211,7 +352,7 @@ export function MeetAgentClient({ token, botName, roleLabel }: Props) {
       closed = true;
       cleanup();
     };
-  }, [token]);
+  }, [token, videoRelayWsUrl]);
 
   const ringClass =
     state === "speaking"
@@ -243,11 +384,19 @@ export function MeetAgentClient({ token, botName, roleLabel }: Props) {
       </div>
 
       <h1 className="mt-6 text-2xl font-semibold tracking-tight text-white">{botName}</h1>
-      <p className="mt-1 text-sm text-zinc-400">{roleLabel} · GPT-Live-1.2</p>
+      <p className="mt-1 text-sm text-zinc-400">
+        {roleLabel} · GPT-Live-1.2{videoRelayWsUrl ? " · Vision" : ""}
+      </p>
 
       <div className={`mt-4 text-sm font-medium ${statusColor}`}>
         {state === "speaking" ? "Speaking..." : detail}
       </div>
+
+      {visionLabel && (
+        <div className="mt-2 px-3 py-1 rounded-full bg-zinc-900 border border-zinc-800 text-xs text-emerald-300">
+          Seeing: {visionLabel}
+        </div>
+      )}
 
       {needsClick && (
         <button
