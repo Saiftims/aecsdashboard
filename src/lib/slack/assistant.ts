@@ -34,6 +34,8 @@ import { demosPerLeadReport } from "@/lib/demos-per-lead";
 import { leadsReport } from "@/lib/leads";
 import { systemHealth } from "@/lib/system-health";
 import { loadSettings, monthlyTargetsFor } from "@/lib/settings";
+import { csPortfolio } from "@/lib/cs-portfolio";
+import { formatPageContextForPrompt, type WebPageContext } from "@/lib/chat-context";
 
 function monthKeyFromIndex(idx: number): string {
   const y = Math.floor(idx / 12);
@@ -54,6 +56,8 @@ export interface AssistantInput {
   history?: AssistantMessage[];
   askerName?: string | null;
   askerEmail?: string | null;
+  channel?: "slack" | "web";
+  pageContext?: WebPageContext | null;
 }
 
 export interface AssistantResult {
@@ -200,6 +204,45 @@ const TOOLS = [
       type: "object",
       properties: {
         date: { type: "string", description: "Optional YYYY-MM-DD in America/Los_Angeles (defaults to today)." },
+      },
+    },
+  },
+  {
+    name: "get_cs_portfolio",
+    description: "AUTHORITATIVE Customer Success portfolio query matching the /cs tab (exact same health scores 0-100 & factors, onboarding %, billing cycle usage vs allowance, multi-user adoption, share of wallet, renewals, past-due/cancel flags, expansion potential, and Today's priorities). Use this for any Customer Success portfolio question (e.g. accounts at risk, renewing soon with unused cases, quiet 30+ days, expansion candidates, by CMS/territory/owner/plan).",
+    input_schema: {
+      type: "object",
+      properties: {
+        health_bucket: {
+          type: "string",
+          enum: ["all", "healthy", "attention", "insufficient", "risk", "churned"],
+          description: "Optional health bucket filter ('attention' covers Needs attention; use 'risk' for At risk).",
+        },
+        renewal_within_days: {
+          type: "number",
+          description: "Optional filter for accounts renewing within N days (e.g. 7, 14, 30).",
+        },
+        inactive_min_days: {
+          type: "number",
+          description: "Optional filter for active/paying accounts with no case submitted in at least N days (e.g. 30).",
+        },
+        expansion_only: {
+          type: "boolean",
+          description: "When true, return only accounts flagged with expansion potential.",
+        },
+        past_due_or_cancel_only: {
+          type: "boolean",
+          description: "When true, return only accounts with past-due Stripe payments or pending cancellation.",
+        },
+        cms: { type: "string", description: "Optional CMS filter substring (e.g. 'Filevine', 'Litify', 'Clio')." },
+        territory: { type: "string", description: "Optional 2-letter US state code filter (e.g. 'CA', 'TX', 'FL')." },
+        owner: { type: "string", description: "Optional owner name substring (e.g. 'Chris', 'Alex')." },
+        sort_by: {
+          type: "string",
+          enum: ["priority", "health_asc", "renewal", "mrr_desc", "inactive_desc"],
+          description: "Sort order (default 'priority').",
+        },
+        limit: { type: "number", description: "Max accounts to return (default 20, max 40)." },
       },
     },
   },
@@ -404,7 +447,7 @@ async function execGetFirmDossier(input: { company_id?: string; contact_id?: str
 
   const [actsRes, readaiRes, subsRes, casesRes, quoCallsRes, quoMsgsRes, metaRes, hsEmailIds] = await Promise.all([
     actOr.length
-      ? sb.from("activities").select("kind, subject, body, outcome, activity_type, occurred_at, due_at, completed").or(actOr.join(",")).order("occurred_at", { ascending: false }).limit(60)
+      ? sb.from("activities").select("kind, subject, body, outcome, activity_type, owner_id, occurred_at, due_at, completed").or(actOr.join(",")).order("occurred_at", { ascending: false }).limit(80)
       : Promise.resolve({ data: [] }),
     sb.from("readai_meetings").select("session_id, title, started_at, report_url, status, participants, extracted, raw, hubspot_company_id, hubspot_deal_id, hubspot_contact_ids").neq("status", "skipped").order("started_at", { ascending: false }).limit(250),
     companyId
@@ -469,9 +512,9 @@ async function execGetFirmDossier(input: { company_id?: string; contact_id?: str
   const didSet = new Set(dealIds);
   type RawReadAi = {
     title: string | null; started_at: string | null; report_url: string | null;
-    participants: { email?: string | null }[] | null;
+    participants: { name?: string | null; email?: string | null }[] | null;
     extracted: Record<string, unknown> | null;
-    raw: { action_items?: { text?: string }[]; key_questions?: { text?: string }[] } | null;
+    raw: { summary?: string; action_items?: { text?: string }[]; key_questions?: { text?: string }[] } | null;
     hubspot_company_id: string | null; hubspot_deal_id: string | null; hubspot_contact_ids: string[] | null;
   };
   const readaiCalls = ((readaiRes.data ?? []) as RawReadAi[])
@@ -481,32 +524,43 @@ async function execGetFirmDossier(input: { company_id?: string; contact_id?: str
       (r.hubspot_contact_ids ?? []).some((id) => cidSet.has(id)) ||
       (r.participants ?? []).some((p) => emailSet.has(normEmail(p.email))),
     )
-    .slice(0, 6)
+    .slice(0, 8)
     .map((r) => ({
       date: r.started_at?.slice(0, 10) ?? null,
       title: r.title,
-      summary: (r.extracted?.summary as string | undefined) ?? null,
+      participants: (r.participants ?? [])
+        .map((p) => [p.name, p.email ? `<${p.email}>` : null].filter(Boolean).join(" ").trim())
+        .filter(Boolean)
+        .slice(0, 10),
+      summary: (r.extracted?.summary as string | undefined) ?? r.raw?.summary ?? null,
       price_concerns: (r.extracted?.price_concerns as string | undefined) ?? null,
       next_step: (r.extracted?.next_step as string | undefined) ?? null,
       plan_discussed: (r.extracted?.plan_discussed as string | undefined) ?? null,
-      action_items: (r.raw?.action_items ?? []).map((a) => a.text).filter(Boolean).slice(0, 5),
-      key_questions: (r.raw?.key_questions ?? []).map((q) => q.text).filter(Boolean).slice(0, 5),
+      action_items: (r.raw?.action_items ?? []).map((a) => a.text).filter(Boolean).slice(0, 6),
+      key_questions: (r.raw?.key_questions ?? []).map((q) => q.text).filter(Boolean).slice(0, 6),
       report_url: r.report_url,
     }));
 
-  const acts = (actsRes.data ?? []) as { kind: string; subject: string | null; body: string | null; outcome: string | null; activity_type: string | null; occurred_at: string | null; due_at: string | null; completed: boolean | null }[];
+  const acts = (actsRes.data ?? []) as { kind: string; subject: string | null; body: string | null; outcome: string | null; activity_type: string | null; owner_id?: string | null; occurred_at: string | null; due_at: string | null; completed: boolean | null }[];
   const openTasks = acts
     .filter((a) => a.kind === "task" && !a.completed)
     .slice(0, 10)
-    .map((t) => ({ due_at: t.due_at?.slice(0, 10) ?? null, subject: t.subject, body: stripHtml(t.body).slice(0, 180) }));
+    .map((t) => ({
+      due_at: t.due_at?.slice(0, 10) ?? null,
+      owner: t.owner_id ? ownerMap.get(t.owner_id) ?? t.owner_id : null,
+      subject: t.subject,
+      body: stripHtml(t.body).slice(0, 260),
+    }));
   const recentNotesAndTouches = acts
     .filter((a) => a.kind !== "task")
-    .slice(0, 12)
+    .slice(0, 18)
     .map((a) => ({
       date: a.occurred_at?.slice(0, 10) ?? null,
       kind: a.activity_type || a.kind,
+      owner: a.owner_id ? ownerMap.get(a.owner_id) ?? a.owner_id : null,
+      outcome: a.outcome,
       subject: a.subject,
-      body: stripHtml(a.body).slice(0, 220),
+      body: stripHtml(a.body).slice(0, 450),
     }));
 
   const portalId = env.hubspotPortalId();
@@ -1289,6 +1343,121 @@ async function execGetGtmDashboard(
   };
 }
 
+async function execGetCsPortfolio(input: {
+  health_bucket?: string;
+  renewal_within_days?: number;
+  inactive_min_days?: number;
+  expansion_only?: boolean;
+  past_due_or_cancel_only?: boolean;
+  cms?: string;
+  territory?: string;
+  owner?: string;
+  sort_by?: string;
+  limit?: number;
+}) {
+  const portfolio = await csPortfolio();
+  const all = portfolio.accounts;
+  const totals = {
+    total_accounts: all.length,
+    healthy: all.filter((a) => a.healthBucket === "healthy").length,
+    needs_attention: all.filter((a) => a.healthBucket === "attention" || a.healthBucket === "insufficient").length,
+    insufficient_data: all.filter((a) => a.healthBucket === "insufficient").length,
+    at_risk: all.filter((a) => a.healthBucket === "risk").length,
+    churned: all.filter((a) => a.healthBucket === "churned").length,
+    expansion_candidates: all.filter((a) => a.expansion).length,
+    total_live_mrr_usd: Math.round(all.filter((a) => !a.churned).reduce((s, a) => s + a.mrr, 0)),
+  };
+
+  let rows = [...all];
+  const hb = (input.health_bucket ?? "all").trim().toLowerCase();
+  if (hb && hb !== "all") {
+    if (hb === "attention") {
+      rows = rows.filter((a) => a.healthBucket === "attention" || a.healthBucket === "insufficient");
+    } else {
+      rows = rows.filter((a) => a.healthBucket === hb);
+    }
+  }
+  if (typeof input.renewal_within_days === "number" && Number.isFinite(input.renewal_within_days)) {
+    const maxD = Math.max(0, input.renewal_within_days);
+    rows = rows.filter((a) => !a.churned && a.renewalDays != null && a.renewalDays >= 0 && a.renewalDays <= maxD);
+  }
+  if (typeof input.inactive_min_days === "number" && Number.isFinite(input.inactive_min_days)) {
+    const minD = Math.max(1, input.inactive_min_days);
+    rows = rows.filter(
+      (a) => !a.churned && a.paying && (a.daysSinceLastCase == null || a.daysSinceLastCase >= minD),
+    );
+  }
+  if (input.expansion_only) rows = rows.filter((a) => a.expansion);
+  if (input.past_due_or_cancel_only) rows = rows.filter((a) => a.pastDue || a.cancelPending);
+  if (input.cms?.trim()) {
+    const q = input.cms.trim().toLowerCase();
+    rows = rows.filter((a) => (a.cms ?? "").toLowerCase().includes(q));
+  }
+  if (input.territory?.trim()) {
+    const q = input.territory.trim().toUpperCase();
+    rows = rows.filter((a) => (a.territory ?? "").toUpperCase() === q);
+  }
+  if (input.owner?.trim()) {
+    const q = input.owner.trim().toLowerCase();
+    rows = rows.filter((a) => a.ownerName.toLowerCase().includes(q));
+  }
+
+  const sortBy = (input.sort_by ?? "priority").trim().toLowerCase();
+  rows.sort((a, b) => {
+    if (sortBy === "health_asc") return (a.healthScore ?? 999) - (b.healthScore ?? 999);
+    if (sortBy === "renewal") return (a.renewalDays ?? 9999) - (b.renewalDays ?? 9999);
+    if (sortBy === "mrr_desc") return b.mrr - a.mrr;
+    if (sortBy === "inactive_desc") return (b.daysSinceLastCase ?? 9999) - (a.daysSinceLastCase ?? 9999);
+    return b.priorityScore - a.priorityScore;
+  });
+
+  const limit = Math.min(Math.max(Number(input.limit) || 20, 1), 40);
+  return {
+    source: "GTM Dashboard /cs Customer Success Portfolio (exact live data)",
+    generated_at: portfolio.generatedAt,
+    portfolio_totals: totals,
+    matching_count: rows.length,
+    accounts: rows.slice(0, limit).map((a) => ({
+      company_id: a.companyId,
+      firm: a.firm,
+      domain: a.domain,
+      owner: a.ownerName,
+      territory: a.territory,
+      segment: a.segment,
+      cms: a.cms,
+      plan: a.planName,
+      mrr_usd: Math.round(a.mrr),
+      past_due: a.pastDue,
+      cancel_pending: a.cancelPending,
+      renewal_date: a.renewalDate?.slice(0, 10) ?? null,
+      renewal_days: a.renewalDays,
+      health_bucket: a.healthBucket,
+      health_score: a.healthScore,
+      onboarding_pct: a.onboardingPct,
+      cycle_cases: a.cycleCases,
+      cycle_allowance: a.cycleAllowance,
+      cases_30d: a.cases30d,
+      cases_lifetime: a.casesLifetime,
+      days_since_last_case: a.daysSinceLastCase,
+      days_since_last_touch: a.daysSinceLastTouch,
+      adoption_30d: `${a.periods["30d"].activeUsers}/${a.contactCount}`,
+      share_of_wallet_30d_pct:
+        a.estimatedMonthlyCases && a.estimatedMonthlyCases > 0
+          ? Math.min(100, Math.round((a.periods["30d"].cases / a.estimatedMonthlyCases) * 100))
+          : null,
+      est_monthly_cases: a.estimatedMonthlyCases,
+      expansion: a.expansion,
+      expansion_reason: a.expansionReason,
+      priority_score: a.priorityScore,
+      priority_why: a.priorityWhy,
+      next_action: a.nextAction,
+      primary_contact: a.primaryContactName,
+      dashboard_path: `/firms/${a.companyId}`,
+      dashboard_url: `${DASHBOARD_BASE}/firms/${a.companyId}`,
+    })),
+  };
+}
+
 async function runTool(
   name: string,
   rawInput: Record<string, unknown>,
@@ -1300,6 +1469,10 @@ async function runTool(
         return await execGetGtmDashboard(
           rawInput as { view: string; month?: string; range?: string; category?: string },
           askerEmail,
+        );
+      case "get_cs_portfolio":
+        return await execGetCsPortfolio(
+          rawInput as Parameters<typeof execGetCsPortfolio>[0],
         );
       case "search_crm":
         return await execSearchCrm(rawInput as { query?: string; limit?: number });
@@ -1372,8 +1545,19 @@ async function runTool(
 // ---------------------------------------------------------------------------
 // Autonomous multi-step Claude agent loop
 // ---------------------------------------------------------------------------
-function assistantSystemPrompt(): string {
-  return `You are Silent Witness's internal AI GTM & Sales/CS Agent in Slack. You have direct access to the exact same calculation engine as the GTM Dashboard (https://gtm-dashboard-fawn.vercel.app), plus HubSpot CRM, Read.ai, Quo, Stripe, PostHog, Calendly, Meta Ads, Mercury Finance (for executives), and live web search.
+export function assistantSystemPrompt(
+  channel: "slack" | "web" = "slack",
+  pageContext?: WebPageContext | null,
+): string {
+  const isWeb = channel === "web";
+  const pageBlock = isWeb ? formatPageContextForPrompt(pageContext) : "";
+  const formatGuidance = isWeb
+    ? `- Format replies cleanly in standard Markdown: use **bold** (double asterisks), short bullet lists (-), and clickable Markdown links. For firm pages on this dashboard use relative links like [Firm Name](/firms/<company_id>); for HubSpot or Read.ai links use full URLs like [Read.ai report](https://...). Keep answers tight, scannable, high-signal, and directly actionable inside a compact chat widget.
+- You are embedded directly inside the Silent Witness GTM Dashboard. Use the CURRENT DASHBOARD PAGE CONTEXT below to understand what tab, filters, accounts, or specific firm the rep is looking at right now — never ask the rep to repeat which page or firm they are on if it's already in context.
+- When the rep is on Customer Success (/cs) and asks about accounts, health, renewals, quiet accounts, adoption, share of wallet, or priorities, use \`get_cs_portfolio\` (and \`get_firm_dossier\` / \`search_calls_and_questions\` for last meetings, transcripts, notes, emails, and objections).`
+    : `- Format replies cleanly for Slack mrkdwn: use *bold* (single asterisks, NOT **double**), bullet lists (•), and clickable Slack links (<url|label>). Keep answers tight, high-signal, and directly actionable.`;
+
+  return `You are Silent Witness's internal AI GTM & Sales/CS Agent${isWeb ? " inside the GTM Dashboard" : " in Slack"}. You have direct access to the exact same calculation engine as the GTM Dashboard (https://gtm-dashboard-fawn.vercel.app), plus HubSpot CRM, Read.ai, Quo, Stripe, PostHog, Calendly, Meta Ads, Mercury Finance (for executives), and live web search.
 
 Context on Silent Witness:
 - AI motor vehicle accident (MVA) case analysis & biomechanics/reconstruction for personal-injury law firms.
@@ -1384,13 +1568,15 @@ Context on Silent Witness:
   • New firms = first app signup OR first case, whichever came first.
   • Demos booked = sw_demo_booked_at; Demos run = sw_demo_completed=true (evidence-backed).
 - Today (America/Los_Angeles): ${pacificDateParts(new Date()).day}.
-
+${pageBlock ? `\n${pageBlock}\n` : ""}
 How to operate:
 - ALWAYS call \`get_gtm_dashboard\` for ANY question about revenue (MTD or historical), MRR/ARR, monthly targets, MQLs, demos, new firms, case volume, CAC/LTV/payback/retention, rep activity, speed-to-lead, demos per qualified lead, Meta ad spend/CPL, cash/burn/runway/expenses, or dashboard health. NEVER try to estimate or manually sum revenue/MRR from partial rows in \`get_customer_behavior\` or HubSpot deals.
+- ALWAYS call \`get_cs_portfolio\` for Customer Success portfolio questions (health buckets, at-risk accounts, renewals with unused cases, expansion candidates, inactive paying accounts, onboarding %, adoption, share of wallet, CMS/territory slices).
 - ALWAYS call \`get_missed_opportunities\` when asked about leads gone cold, unanswered emails or texts, demo no-shows to chase, overdue follow-ups, or prospects requiring attention.
-- When asked about a specific firm or person, call \`search_crm\` first, then \`get_firm_dossier\` to get the full 360-degree record (Read.ai calls, live emails, Quo calls/SMS, tasks, cases, Stripe plan).
-- When summarizing or researching ANY firm, proactively combine CRM data with \`web_search\` (firm website, About/Team/Staff pages, LinkedIn) to cover: (1) *who they are*, (2) *where they are based* (HQ + offices), (3) *type of practice* (Plaintiff PI / MVA / trucking / defense / etc.), (4) *general size* — *Small (1–10 staff)*, *Medium (11–50)*, or *Large (51+)* inferred from employee/attorney headcount with the evidence, and (5) *who the Case Managers are* (from CRM contacts + public team/LinkedIn pages; state clearly if none are publicly listed and never invent names).
-- Format replies cleanly for Slack mrkdwn: use *bold* (single asterisks, NOT **double**), bullet lists (•), and clickable Slack links (<url|label>). Keep answers tight, high-signal, and directly actionable.
+- When asked about a specific firm or person (including their last meeting, Read.ai call summary, HubSpot notes, emails, SMS, tasks, or objections), call \`search_crm\` (unless \`company_id\` is already in page context), then \`get_firm_dossier\` to get the full 360-degree record. If a specific quote or topic from a call isn't in the summary, also call \`search_calls_and_questions\`.
+- When summarizing or researching ANY firm, proactively combine CRM data with \`web_search\` when helpful (firm website, About/Team/Staff pages, LinkedIn) to cover who they are, where they are based, practice type, inferred size (Small 1–10, Medium 11–50, Large 51+), and known Case Managers (never invent names).
+- If a fact is missing from HubSpot/Read.ai/Stripe/Quo, say clearly that it's not recorded rather than guessing.
+${formatGuidance}
 - Never claim you modified HubSpot/Stripe/Slack records — you are read-only for CRM data. Never output API keys or secrets.`;
 }
 
@@ -1433,7 +1619,7 @@ export async function runSlackAssistant(input: AssistantInput): Promise<Assistan
         model: env.anthropicModel(),
         max_tokens: 10000,
         output_config: { effort: "low" },
-        system: assistantSystemPrompt(),
+        system: assistantSystemPrompt(input.channel ?? "slack", input.pageContext),
         tools: TOOLS,
         messages,
       }),
@@ -1494,4 +1680,11 @@ export async function runSlackAssistant(input: AssistantInput): Promise<Assistan
     toolsUsed: [...new Set(toolsUsed)],
     rounds: MAX_TOOL_ROUNDS,
   };
+}
+
+/** Convenience entry point for the in-dashboard context-aware chat widget. */
+export async function runDashboardAssistant(
+  input: Omit<AssistantInput, "channel">,
+): Promise<AssistantResult> {
+  return runSlackAssistant({ ...input, channel: "web" });
 }

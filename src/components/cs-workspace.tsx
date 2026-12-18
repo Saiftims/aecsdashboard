@@ -22,6 +22,7 @@ import {
   selectCls,
   type BadgeTone,
 } from "@/components/ui";
+import { useRegisterChatContext } from "@/components/chat-context";
 import type {
   CsAccount,
   CsHealthBucket,
@@ -306,6 +307,81 @@ export function CsWorkspace({ data }: { data: CsPortfolioData }) {
   const totalPages = Math.max(1, Math.ceil(rows.length / pageSize));
   const safePage = Math.min(page, totalPages - 1);
   const pageSlice = rows.slice(safePage * pageSize, safePage * pageSize + pageSize);
+
+  // Share live filtered Customer Success view with the floating AI chat widget
+  const kpiLabel =
+    kpi === "healthy" ? "Healthy"
+      : kpi === "attention" ? "Needs attention"
+        : kpi === "risk" ? "At risk"
+          : kpi === "churned" ? "Churned"
+            : kpi === "expansion" ? "Expansion"
+              : null;
+  const ownerNameSel = owner !== "all" ? data.owners.find((o) => o.id === owner)?.name ?? owner : null;
+  const badgeParts = [
+    "Customer success",
+    kpiLabel ? `${kpiLabel} (${rows.length})` : `${rows.length} accounts`,
+    territory || null,
+    cms || null,
+  ].filter(Boolean);
+
+  useRegisterChatContext({
+    pathname: "/cs",
+    pageTitle: "Customer success",
+    badgeLabel: badgeParts.join(" · "),
+    summary: `Viewing ${rows.length} of ${data.accounts.length} customer accounts (${view} view, date range: ${period}).`,
+    activeFilters: {
+      dateRange: period,
+      owner: ownerNameSel,
+      search: query.trim() || null,
+      kpiTile: kpiLabel,
+      territory: territory || null,
+      firmSize: segment || null,
+      subscription: plan || null,
+      cms: cms || null,
+      onboarding: onboard || null,
+      renewalWithinDays: renewDays ? Number(renewDays) : null,
+      expansionOnly: expandOnly || null,
+    },
+    visibleMetrics: {
+      matchingAccounts: rows.length,
+      totalInBook: kpiCounts.total,
+      healthy: kpiCounts.healthy,
+      needsAttention: kpiCounts.attention,
+      atRisk: kpiCounts.risk,
+      churned: kpiCounts.churned,
+      expansion: kpiCounts.expansion,
+      visibleMrrUsd: Math.round(rows.filter((a) => !a.churned).reduce((s, a) => s + a.mrr, 0)),
+    },
+    topPriorities: priorities.map((a) => ({
+      companyId: a.companyId,
+      firm: a.firm,
+      owner: a.ownerName,
+      plan: a.planName,
+      mrr: Math.round(a.mrr),
+      healthBucket: a.healthBucket,
+      healthScore: a.healthScore,
+      renewalDays: a.renewalDays,
+      daysSinceLastCase: a.daysSinceLastCase,
+      priorityWhy: a.priorityWhy,
+      nextAction: a.nextAction,
+    })),
+    visibleAccounts: rows.slice(0, 15).map((a) => ({
+      companyId: a.companyId,
+      firm: a.firm,
+      owner: a.ownerName,
+      plan: a.planName,
+      mrr: Math.round(a.mrr),
+      healthBucket: a.healthBucket,
+      healthScore: a.healthScore,
+      onboardingPct: a.onboardingPct,
+      cycleCases: a.cycleCases,
+      cycleAllowance: a.cycleAllowance,
+      daysSinceLastCase: a.daysSinceLastCase,
+      renewalDays: a.renewalDays,
+      nextAction: a.nextAction,
+      expansion: a.expansion,
+    })),
+  });
 
   const toggleSort = (col: SortCol) => {
     setPage(0);

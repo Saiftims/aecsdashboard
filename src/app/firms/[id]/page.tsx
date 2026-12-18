@@ -3,6 +3,7 @@ import { notFound, redirect } from "next/navigation";
 import { MonthlyBarChart } from "@/components/charts";
 import { AcceptHandoffButton, FirmActions } from "@/components/firm-actions";
 import { CaseWorkflow, type CaseItem } from "@/components/case-workflow";
+import { RegisterChatContext } from "@/components/chat-context";
 import {
   Badge, Card, CardBody, CardHeader, Cell, Empty, PageHeader, Stat, StatGrid, Table, TextLink,
   healthTone,
@@ -82,6 +83,24 @@ export default async function FirmPage({
 
   return (
     <div className="space-y-6">
+      <RegisterChatContext
+        value={{
+          pathname: `/firms/${company.hubspot_id}`,
+          pageTitle: "Firm profile",
+          badgeLabel: `Firm · ${company.name ?? company.hubspot_id}`,
+          summary: `Viewing single firm profile for ${company.name ?? company.hubspot_id}.`,
+          firm: {
+            companyId: company.hubspot_id,
+            name: company.name ?? company.hubspot_id,
+            domain: company.domain ?? null,
+            segment: segment ?? null,
+            health: company.health_category ?? null,
+            casesLifetime: company.cases_lifetime ?? null,
+            cases30d: company.cases_30d ?? null,
+            cms: p.sw_case_management_system ? String(p.sw_case_management_system) : null,
+          },
+        }}
+      />
       <PageHeader
         eyebrow="Firm"
         title={company.name ?? company.domain}
