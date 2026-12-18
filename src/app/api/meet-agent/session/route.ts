@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from "next/server";
 import { env } from "@/lib/env";
 import {
   buildOpenAiLiveSessionPayload,
+  normalizeSdpOffer,
   resolvePersona,
   verifyMeetAgentToken,
 } from "@/lib/meet-agent";
@@ -33,8 +34,8 @@ export async function POST(req: NextRequest) {
     return NextResponse.json({ error: "Invalid JSON body" }, { status: 400 });
   }
 
-  const sdp = (body.sdp || "").trim();
-  if (!sdp || !sdp.includes("v=0")) {
+  const sdp = normalizeSdpOffer(body.sdp);
+  if (!sdp) {
     return NextResponse.json({ error: "Valid WebRTC SDP offer is required" }, { status: 400 });
   }
 

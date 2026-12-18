@@ -5,6 +5,7 @@ import {
   buildRecallBotPayload,
   createMeetAgentToken,
   normalizeMeetingUrl,
+  normalizeSdpOffer,
   resolvePersona,
   verifyMeetAgentToken,
 } from "@/lib/meet-agent";
@@ -79,5 +80,11 @@ describe("payload builders", () => {
     expect(body.session.audio.output.voice).toBe("ash");
     expect(body.session.speech_eagerness).toBe("low");
     expect(body.transport).toEqual({ type: "webrtc", sdp: "v=0\r\n..." });
+  });
+
+  it("preserves CRLF line endings and trailing CRLF on SDP offers", () => {
+    expect(normalizeSdpOffer("v=0\no=- 1 2 IN IP4 127.0.0.1")).toBe("v=0\r\no=- 1 2 IN IP4 127.0.0.1\r\n");
+    expect(normalizeSdpOffer("v=0\r\ns=-\r\n\r\n")).toBe("v=0\r\ns=-\r\n");
+    expect(normalizeSdpOffer("not-an-sdp")).toBeNull();
   });
 });

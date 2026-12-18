@@ -168,6 +168,14 @@ export function buildRecallBotPayload(input: {
   };
 }
 
+/** Normalize an SDP offer for Go/pion WebRTC parsers (CRLF line endings + trailing CRLF). */
+export function normalizeSdpOffer(raw: string | null | undefined): string | null {
+  if (typeof raw !== "string") return null;
+  const normalized = raw.replace(/\r?\n/g, "\r\n").replace(/^(?:\r\n)+/, "").replace(/(?:\r\n)*$/, "\r\n");
+  if (!normalized.startsWith("v=0\r\n")) return null;
+  return normalized;
+}
+
 /** Build the OpenAI POST /v1/live/sessions WebRTC request body for GPT-Live-1.2. */
 export function buildOpenAiLiveSessionPayload(input: {
   sdp: string;
