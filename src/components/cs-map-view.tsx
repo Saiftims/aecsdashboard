@@ -40,9 +40,9 @@ const US_CENTER: [number, number] = [38.5, -96.5];
 const US_ZOOM = 4;
 const MAX_VISIT_STOPS = 10;
 
-const LIGHT_TILES = "https://{s}.basemaps.cartocdn.com/rastertiles/voyager/{z}/{x}/{y}{r}.png";
-const DARK_TILES = "https://{s}.basemaps.cartocdn.com/dark_all/{z}/{x}/{y}{r}.png";
-const TILE_ATTR = '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> &copy; <a href="https://carto.com/attributions">CARTO</a>';
+const MAP_TILES =
+  "https://server.arcgisonline.com/ArcGIS/rest/services/World_Street_Map/MapServer/tile/{z}/{y}/{x}";
+const TILE_ATTR = "Tiles &copy; Esri &mdash; Source: Esri, HERE, Garmin, OpenStreetMap contributors";
 
 const TEAM_RECIPIENTS = [
   { label: "Nick Salazar", email: "nick@silentwitness.ai" },
@@ -374,11 +374,9 @@ export default function CsMapView({ accounts }: { accounts: CsAccount[] }) {
     });
     mapRef.current = map;
 
-    const isDark = document.documentElement.classList.contains("dark");
-    const tile = L.tileLayer(isDark ? DARK_TILES : LIGHT_TILES, {
+    const tile = L.tileLayer(MAP_TILES, {
       attribution: TILE_ATTR,
-      subdomains: "abcd",
-      maxZoom: 19,
+      maxZoom: 18,
     }).addTo(map);
     tileRef.current = tile;
 
@@ -397,15 +395,7 @@ export default function CsMapView({ accounts }: { accounts: CsAccount[] }) {
     });
     syncViewport();
 
-    // Watch theme toggle (.dark on <html>) to swap basemap cleanly
-    const obs = new MutationObserver(() => {
-      const darkNow = document.documentElement.classList.contains("dark");
-      tileRef.current?.setUrl(darkNow ? DARK_TILES : LIGHT_TILES);
-    });
-    obs.observe(document.documentElement, { attributes: true, attributeFilter: ["class"] });
-
     return () => {
-      obs.disconnect();
       map.remove();
       mapRef.current = null;
       tileRef.current = null;

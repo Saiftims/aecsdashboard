@@ -153,3 +153,11 @@ body {
   color: var(--foreground) !important;
   font-weight: 600;
 }
+
+/* Leaflet map: drop browser focus rectangle on clicked state polygons and invert tiles cleanly in dark mode. */
+.leaflet-container .leaflet-interactive:focus {
+  outline: none;
+}
+.dark .leaflet-tile-pane {
+  filter: invert(100%) hue-rotate(180deg) brightness(92%) contrast(90%);
+}
