@@ -170,11 +170,15 @@ export async function syncCases() {
   );
   stats.purgedTest = purge.count ?? 0;
   // Also drop cases whose creator is an internal silentwitness.ai / saif+ user -
-  // except inside an account the owner has declared a real customer (CF
-  // Injury runs on diego+10@silentwitness.ai), whose rows must survive.
+  // except inside an account (or exact alias email) the owner has declared a
+  // real customer (CF Injury on diego+10@, Quantum Alliance on sachi+quantum@),
+  // whose rows must survive.
   const realAccounts = `(${[...REAL_DESPITE_STAFF_EMAIL.accounts].join(",")})`;
-  await must("cases purge (silentwitness.ai)", sb.from("cases").delete().like("creator_email", "%@silentwitness.ai")
-    .or(`posthog_account_id.is.null,posthog_account_id.not.in.${realAccounts}`));
+  const realEmails = [...REAL_DESPITE_STAFF_EMAIL.emails];
+  const swPurge = sb.from("cases").delete().like("creator_email", "%@silentwitness.ai")
+    .or(`posthog_account_id.is.null,posthog_account_id.not.in.${realAccounts}`);
+  if (realEmails.length) swPurge.not("creator_email", "in", `(${realEmails.join(",")})`);
+  await must("cases purge (silentwitness.ai)", swPurge);
   await must("cases purge (saif+)", sb.from("cases").delete().like("creator_email", "saif+%")
     .or(`posthog_account_id.is.null,posthog_account_id.not.in.${realAccounts}`));
 
@@ -242,6 +246,15 @@ export async function syncCases() {
   };
   for (const m of mappings ?? []) {
     if (m.sw_account_id && m.hubspot_company_id) byAccount.set(m.sw_account_id, m.hubspot_company_id);
+  }
+  const mappedAccountIds = new Set(byAccount.keys());
+  // Explicit account/email -> HubSpot company pins for staff-alias customer
+  // accounts (e.g. Quantum Alliance on sachi+quantum@silentwitness.ai).
+  for (const [acc, cid] of Object.entries(REAL_DESPITE_STAFF_EMAIL.accountToCompany)) {
+    if (!byAccount.has(acc)) byAccount.set(acc, cid);
+  }
+  for (const [email, cid] of Object.entries(REAL_DESPITE_STAFF_EMAIL.emailToCompany)) {
+    if (!byContactEmail.has(email)) byContactEmail.set(email, cid);
   }
   const existingById = new Map((existingCases ?? []).map((c) => [c.case_id, c]));
   // `sw_id` is the table's PRIMARY KEY and is where a hand-entered row records
@@ -382,8 +395,9 @@ export async function syncCases() {
     const byName = bySlug.get((it.firmName ?? "").toLowerCase().replace(/[^a-z0-9]/g, "")) || null;
     const companyId = byAccount.get(target) ?? byName;
     if (!companyId) continue;
-    if (!byAccount.has(target)) {
+    if (!mappedAccountIds.has(target)) {
       byAccount.set(target, companyId);
+      mappedAccountIds.add(target);
       bootstrapMappings.push({ sw_account_id: target, hubspot_company_id: companyId, confirmed: false });
       stats.bootstrapped += 1;
     }
@@ -409,8 +423,23 @@ export async function syncCases() {
     }
   }
   const phCaseIds = new Set(phCases.map((c) => c.caseId));
-  // Ensure every qualifying newton intake submission enters the loop even if
-  // listAllCases/listCasesFromUrls didn't return a row for it yet.
+  // Ensure every qualifying portal/impersonated or newton intake submission
+  // enters the loop even if listAllCases/listCasesFromUrls didn't return a row
+  // for it yet.
+  for (const [cid, info] of portalCase) {
+    if (!phCaseIds.has(cid)) {
+      phCases.push({
+        caseId: cid,
+        accountId: null,
+        creatorEmail: null,
+        submittedAt: info.submittedAt,
+        completedAt: null,
+        deliveredAt: null,
+        analysisType: null,
+      });
+      phCaseIds.add(cid);
+    }
+  }
   for (const [cid, info] of newtonCase) {
     if (!phCaseIds.has(cid)) {
       phCases.push({

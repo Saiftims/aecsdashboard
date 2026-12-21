@@ -133,21 +133,40 @@ export const NEWTON_CASES_FROM = "2026-12-01";
 const TEST_LOCAL_PREFIXES = ["sachi", "diego", "saif"];
 
 /** Real customers that read as internal because their account was set up on a
- * staff address. CF Injury = Chudacoff Friedman Simon Graff & Cherin LLP
- * (cfinjurylaw.com, HubSpot 428093705407): its app account and Stripe
- * customer both run on diego+10@silentwitness.ai. Owner, 2026-10-14 "they are
- * a real customer"; 2026-10-23 "do not exclude any of cf injurys cases". An
- * actor INSIDE one of these accounts is the customer, whatever the email; the
- * email on its own (no account) still reads internal, so Diego's other
- * plus-addresses are untouched. */
+ * staff address:
+ * - CF Injury = Chudacoff Friedman Simon Graff & Cherin LLP (cfinjurylaw.com,
+ *   HubSpot 428093705407): app account and Stripe customer run on
+ *   diego+10@silentwitness.ai (owner-confirmed 2026-10-14, 2026-10-23).
+ * - Quantum Alliance (quantummga.com, HubSpot 463589752021): app account
+ *   acc_98afa32976bf4b6f9924e4fa97ba6e32 runs on sachi+quantum@silentwitness.ai
+ *   (owner-confirmed 2026-12-21). Pinned explicitly to 463589752021 because
+ *   HubSpot also has a typo-domain duplicate company (wuantummga.com,
+ *   463450857669) with the exact same name "Quantum Alliance", which made
+ *   name-slug resolution return ambiguous/empty.
+ *
+ * An actor inside a listed account (or using a listed exact staff-alias email)
+ * is treated as the customer; other sachi/diego/saif addresses remain internal. */
 export const REAL_DESPITE_STAFF_EMAIL = {
-  accounts: new Set(["acc_58715619ff50400c8330ceeba77c220d"]),
+  accounts: new Set([
+    "acc_58715619ff50400c8330ceeba77c220d", // CF Injury
+    "acc_98afa32976bf4b6f9924e4fa97ba6e32", // Quantum Alliance (sachi+quantum@silentwitness.ai)
+  ]),
+  emails: new Set([
+    "sachi+quantum@silentwitness.ai", // Quantum Alliance
+  ]),
   stripeCustomers: new Set(["cus_USJrd91b84An63"]),
+  accountToCompany: {
+    "acc_98afa32976bf4b6f9924e4fa97ba6e32": "463589752021", // Quantum Alliance (quantummga.com)
+  } as Record<string, string>,
+  emailToCompany: {
+    "sachi+quantum@silentwitness.ai": "463589752021", // Quantum Alliance (quantummga.com)
+  } as Record<string, string>,
 };
 
 export function isTestCaseActor(email: string | null, accountId: string | null): boolean {
   if (accountId && REAL_DESPITE_STAFF_EMAIL.accounts.has(accountId)) return false;
   const e = (email ?? "").trim().toLowerCase();
+  if (e && REAL_DESPITE_STAFF_EMAIL.emails.has(e)) return false;
   if (e) {
     if (TEST_EMAILS.includes(e)) return true;
     if (e === "saif@silentwitness.ai") return true;

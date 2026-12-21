@@ -21,7 +21,7 @@
  *    so netting it read every new subscriber's first month as $0. See
  *    `loadRevenueFacts` in lib/revenue.ts, the one place the figure is built.
  */
-import { isTestCaseActor } from "@/lib/cases/provider";
+import { REAL_DESPITE_STAFF_EMAIL, isTestCaseActor } from "@/lib/cases/provider";
 import {
   listCharges, listCustomers, listInvoices, listPrices, listSubscriptions,
   StripeCharge, StripeInvoice,
@@ -143,6 +143,8 @@ export async function syncStripe() {
   }
 
   const match = (email: string, name: string | null | undefined) => {
+    const pinned = REAL_DESPITE_STAFF_EMAIL.emailToCompany[email];
+    if (pinned) return { id: pinned, method: "manual" };
     const manual = EMAIL_TO_COMPANY_NAME[email];
     if (manual) {
       const id = byName.get(normName(manual));
