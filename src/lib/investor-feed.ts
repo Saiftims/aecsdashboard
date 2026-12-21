@@ -7,8 +7,42 @@ import { fetchCore, retentionReport } from "@/lib/queries";
 import { unitEconomicsSnapshot } from "@/lib/unit-economics";
 import { subscribersReport } from "@/lib/subscribers";
 import { loadRevenueFacts } from "@/lib/revenue";
+import { financeSummary, type BurnMethod } from "@/lib/finance";
+import { loadSettings } from "@/lib/settings";
 import { SALES_PIPELINE_ID, SALES_STAGE_LABELS, SALES_STAGE_ORDER, SALES_STAGES } from "@/lib/hubspot/stages";
 import { supabaseService } from "@/lib/supabase/server";
+
+export interface InvestorFinanceMonth {
+  index: number;
+  label: string;
+  partial: boolean;
+  revenue: number | null;
+  refunded: number | null;
+  expenses: number;
+  byCategory: Record<string, number>;
+  netIncome: number | null;
+}
+
+export interface InvestorFinance {
+  cash: number;
+  accountCount: number;
+  months: InvestorFinanceMonth[];
+  categories: string[];
+  burnMode: BurnMethod;
+  burnBasis: string[];
+  burnBasisPartial: boolean;
+  grossBurn: number | null;
+  netBurn: number | null;
+  averageGrossBurn: number | null;
+  averageNetBurn: number | null;
+  currentMonthGrossBurn: number | null;
+  currentMonthNetBurn: number | null;
+  runwayMonths: number | null;
+  cashOut: string | null;
+  uncategorized: number;
+  totalExpenses: number;
+  vendorRefunds: number;
+}
 
 export interface InvestorMonth {
   key: string;          // "2026-07"
@@ -70,6 +104,7 @@ export interface InvestorFeed {
     collectedLastMonth: number;
   };
   usage: { activatedFirms: number; totalCases: number; casesPerActivatedFirm: number };
+  finance: InvestorFinance | null;
   customers: InvestorCustomer[];
   freeTier: { firm: string; signedUp: string }[];
   definitions: Record<string, string>;
@@ -79,29 +114,82 @@ const SOURCE_LABEL: Record<string, string> = {
   meta: "Meta Ads", referral: "Referral", website: "Website", selfserve: "Self-serve",
   conference: "Conference", outbound: "Outbound", unknown: "Direct / unrecorded", other: "Other",
 };
-const shortLabel = (key: string) => {
+const shortLabel = (key: string | null | undefined) => {
+  if (!key || !key.includes("-")) return "";
   const [y, m] = key.split("-").map(Number);
-  return `${["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"][m - 1]} ${String(y).slice(2)}`;
+  const name = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"][m - 1];
+  return name ? `${name} ${String(y).slice(2)}` : key;
 };
-const longLabel = (key: string) => {
+const longLabel = (key: string | null | undefined) => {
+  if (!key || !key.includes("-")) return "";
   const [y, m] = key.split("-").map(Number);
-  return `${["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"][m - 1]} ${y}`;
+  const name = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"][m - 1];
+  return name ? `${name} ${y}` : key;
 };
 
 export async function investorFeed(): Promise<InvestorFeed> {
   const sb = supabaseService();
-  const [report, ue, subs, facts, core, { data: spendRows }] = await Promise.all([
+  const settings = await loadSettings();
+  const financeWithTimeout = Promise.race([
+    financeSummary({
+      burnBasisMonth: settings.burnBasisMonth,
+      burnMethod: settings.burnMethod,
+      excludedPayees: settings.burnExcludedPayees,
+    }).catch((e) => ({ status: "error" as const, message: e instanceof Error ? e.message : String(e) })),
+    new Promise<{ status: "error"; message: string }>((resolve) =>
+      setTimeout(() => resolve({ status: "error", message: "finance timeout" }), 15_000),
+    ),
+  ]);
+  const [report, ue, subs, facts, core, { data: spendRows }, financeRes] = await Promise.all([
     retentionReport(),
     unitEconomicsSnapshot(),
     subscribersReport(),
     loadRevenueFacts(),
     fetchCore(),
     sb.from("meta_ad_spend_daily").select("day, spend_cents, impressions, clicks, leads"),
+    financeWithTimeout,
   ]);
   const now = new Date();
 
-  // Month axis: the master's own series (first case month onward).
-  const keys = report.monthlyCases.map((m) => m.key);
+  const finance: InvestorFinance | null = financeRes.status === "ok"
+    ? {
+        cash: financeRes.summary.cash,
+        accountCount: financeRes.summary.accounts.length,
+        months: financeRes.summary.months.map((m) => ({
+          index: m.index,
+          label: m.label,
+          partial: m.partial,
+          revenue: m.revenue,
+          refunded: m.refunded,
+          expenses: m.expenses,
+          byCategory: m.byCategory,
+          netIncome: m.netIncome,
+        })),
+        categories: financeRes.summary.categories,
+        burnMode: financeRes.summary.burnMode,
+        burnBasis: financeRes.summary.burnBasis,
+        burnBasisPartial: financeRes.summary.burnBasisPartial,
+        grossBurn: financeRes.summary.grossBurn,
+        netBurn: financeRes.summary.netBurn,
+        averageGrossBurn: financeRes.summary.averageGrossBurn,
+        averageNetBurn: financeRes.summary.averageNetBurn,
+        currentMonthGrossBurn: financeRes.summary.currentMonthGrossBurn,
+        currentMonthNetBurn: financeRes.summary.currentMonthNetBurn,
+        runwayMonths: financeRes.summary.runwayMonths,
+        cashOut: financeRes.summary.cashOut,
+        uncategorized: financeRes.summary.uncategorized,
+        totalExpenses: financeRes.summary.totalExpenses,
+        vendorRefunds: financeRes.summary.vendorRefunds,
+      }
+    : null;
+
+  // Month axis: the master's own series (first case month onward), with safe fallback if cases are empty.
+  const rawKeys = report.monthlyCases.length
+    ? report.monthlyCases.map((m) => m.key)
+    : report.monthlyRevenue.length
+    ? report.monthlyRevenue.map((m) => m.key)
+    : report.monthlyMqls.map((m) => m.key);
+  const keys = rawKeys.filter((k): k is string => Boolean(k && k.includes("-")));
   const by = <T extends { key: string }>(rows: T[]) => new Map(rows.map((r) => [r.key, r]));
   const mqls = by(report.monthlyMqls), demos = by(report.monthlyDemos), firms = by(report.monthlyNewFirms),
     cases = by(report.monthlyCases), rev = by(report.monthlyRevenue);
@@ -169,7 +257,7 @@ export async function investorFeed(): Promise<InvestorFeed> {
     .map((c) => ({
       firm: c.firm,
       source: SOURCE_LABEL[c.source] ?? c.source,
-      monthStarted: shortLabel(c.arrivedAt.slice(0, 7)),
+      monthStarted: shortLabel(c.arrivedAt?.slice(0, 7)),
       type: (c.kind === "subscription" ? "Subscription" : "Transactional") as InvestorCustomer["type"],
       plan: planByCompany.get(c.company)?.plan ?? null,
       mrr: c.kind === "subscription" ? Math.round(c.monthly) : 0,
@@ -178,7 +266,7 @@ export async function investorFeed(): Promise<InvestorFeed> {
     }))
     .sort((a, b) => (b.mrr - a.mrr) || (b.grossRevenue - a.grossRevenue));
   const freeTier = ue.customers.filter((c) => c.kind === "signup")
-    .map((c) => ({ firm: c.firm, signedUp: shortLabel(c.arrivedAt.slice(0, 7)) }));
+    .map((c) => ({ firm: c.firm, signedUp: shortLabel(c.arrivedAt?.slice(0, 7)) }));
 
   // Transactional run-rate: per-case cash over the last 3 FULL months.
   const monthIdx = (iso: string) => { const d = new Date(iso); return d.getUTCFullYear() * 12 + d.getUTCMonth(); };
@@ -189,9 +277,15 @@ export async function investorFeed(): Promise<InvestorFeed> {
   const lastKey = keys[keys.length - 2] ?? keys[keys.length - 1];
   const lastMeta = months.find((m) => m.key === lastKey);
 
+  const firstKey = keys[0] ?? "";
+  const finalKey = keys[keys.length - 1] ?? "";
+  const periodLabel = firstKey && finalKey
+    ? `${longLabel(firstKey).split(" ")[0]} – ${longLabel(finalKey)}`
+    : "";
+
   return {
     generatedAt: now.toISOString(),
-    period: { from: keys[0], to: keys[keys.length - 1], label: `${longLabel(keys[0]).split(" ")[0]} – ${longLabel(keys[keys.length - 1])}` },
+    period: { from: firstKey, to: finalKey, label: periodLabel },
     months,
     funnel: {
       mqls: sum((m) => m.mqls), contacted,
@@ -218,6 +312,7 @@ export async function investorFeed(): Promise<InvestorFeed> {
       totalCases: report.frequency.totalCases,
       casesPerActivatedFirm: report.frequency.casesPerActivatedFirm,
     },
+    finance,
     customers, freeTier,
     definitions: {
       mqls: "Every new lead once, in the month the person arrived (Meta form fills qualified or not, website bookings, rep-added), same as the GTM dashboard's MQL chart.",
