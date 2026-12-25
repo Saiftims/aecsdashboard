@@ -349,20 +349,51 @@ describe("buildFinance", () => {
     expect(late.normalized!.lines.find((l) => l.payee === "Ontario Inc")).toMatchObject({ method: "actual", monthly: 6_000 });
   });
 
-  it("takes the Chase card at the month's actual payments and the Meta ads out of it once", () => {
+  it("smooths Chase card payments over the trailing 13 weeks while keeping Meta ads at the live run rate", () => {
     const CARD = { counterparty: "Chase", description: "CHASE CREDIT CRD; EPAY; RAMI HASHISH", category: "Credit & Loan Payments" };
+    // Real-world Dec 2026 pattern: Oct/Nov had one Chase payoff each (~$25k),
+    // Dec caught two billing cycles ($47k). Smoothing over Oct 1 -> Dec 25
+    // avoids a $30k+ single-month spike in gross burn, while live Meta changes
+    // still show up immediately on the Meta line.
+    const decNow = new Date("2026-12-25T12:00:00Z");
     const s = buildFinance({
-      accounts: [{ name: "Checking", balance: 100_000 }],
-      txns: [txn("2026-09-29", -12_000, CARD), txn("2026-10-29", -12_000, CARD), txn("2026-11-24", -12_000, CARD)],
-      revenue: revenue({}), now: NOW,
-      adSpend: { ready: true, byMonth: new Map([[idx("2026-08"), 8_000], [idx("2026-09"), 9_000], [idx("2026-10"), 10_000], [idx("2026-11"), 7_000]]) },
+      accounts: [{ name: "Checking", balance: 270_000 }],
+      txns: [
+        txn("2026-10-28", -24_592.72, CARD),
+        txn("2026-11-13", -24_905.88, CARD),
+        txn("2026-12-03", -28_000, CARD),
+        txn("2026-12-18", -19_087.47, CARD),
+      ],
+      revenue: revenue({}), now: decNow,
+      adSpend: { ready: true, byMonth: new Map([[idx("2026-10"), 14_995.73], [idx("2026-11"), 18_184.55], [idx("2026-12"), 13_616.34]]) },
     });
     const n = s.normalized!;
-    // Meta is the CURRENT month prorated ($7k in 25 days -> $8.4k), never the
-    // Aug-Oct average ($9k): a budget change shows at once.
-    expect(n.byCategory[META_ADS]).toBe(8_400);
-    expect(n.byCategory[CARD_OTHER]).toBe(3_600); // $12k monthly card payments less $8.4k ads
-    expect(n.gross).toBe(12_000);
+    // Meta is the CURRENT month prorated ($13,616.34 in 25 days -> 31 days).
+    expect(n.byCategory[META_ADS]).toBe(Math.round((13_616.34 / 25) * 31 * 100) / 100);
+    // Card other is smoothed across Oct 1 -> Dec 25 (85.5 days):
+    // ($96,586.07 paid - $46,796.62 Meta ads) * 30.4375 / 85.5 = ~$17,725/mo,
+    // NOT December's raw $30,203 lump.
+    const expectedOther = Math.round(((96_586.07 - 46_796.62) * 30.4375 / 85.5) * 100) / 100;
+    expect(n.byCategory[CARD_OTHER]).toBe(expectedOther);
+    expect(n.byCategory[CARD_OTHER]).toBeLessThan(20_000);
+    // Income statement still shows December's literal bank cash flow ($33,471).
+    expect(month(s, "2026-12").byCategory[CARD_OTHER]).toBe(33_471.13);
+
+    // Raising live Meta spend shows up in gross burn immediately instead of
+    // being swallowed by the card carve-out.
+    const higherMeta = buildFinance({
+      accounts: [{ name: "Checking", balance: 270_000 }],
+      txns: [
+        txn("2026-10-28", -24_592.72, CARD),
+        txn("2026-11-13", -24_905.88, CARD),
+        txn("2026-12-03", -28_000, CARD),
+        txn("2026-12-18", -19_087.47, CARD),
+      ],
+      revenue: revenue({}), now: decNow,
+      adSpend: { ready: true, byMonth: new Map([[idx("2026-10"), 14_995.73], [idx("2026-11"), 18_184.55], [idx("2026-12"), 23_616.34]]) },
+    });
+    expect(higherMeta.normalized!.byCategory[META_ADS]).toBeGreaterThan(n.byCategory[META_ADS] + 12_000);
+    expect(higherMeta.normalized!.gross).toBeGreaterThan(n.gross + 8_000);
   });
 
   it("uses the last complete month of Meta spend in the first week, when there is nothing to prorate", () => {

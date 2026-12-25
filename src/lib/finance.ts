@@ -376,13 +376,20 @@ function isExcludedPayee(t: Describable, excluded: string[]): boolean {
  *  (total x 30.44 / 91): a quarterly tax paid once counts a third per month,
  *  real money not removed, just not booked to one month.
  *
- *  EVERYTHING ELSE - contractors, software, the card, Meta - is the month's
+ *  EVERYTHING ELSE - contractors, software, Meta - is the month's
  *  ACTUAL, not an average: the running month once it is `ACTUAL_FROM_DAY`
  *  days in (most monthly vendors have billed by then), else the last
  *  complete month. Meta, which spends daily, is the running month prorated
  *  to a full month from day 7 - the budget as it is now, so a change shows
- *  at once. The Chase card Meta is billed to is the month's card payments
- *  less that ads figure, so the ads are counted once, on their own line.
+ *  at once.
+ *
+ *  THE CHASE CARD Meta is billed to is smoothed over the trailing 13 weeks
+ *  (owner, 2026-12-25: two billing cycles' payoffs landing in December made
+ *  single-month card actuals jump from $6.7k in Nov to $33.5k in Dec). We
+ *  take all Chase card payments in the window less the Meta ads that ran
+ *  inside that same window and spread the non-Meta remainder to a monthly
+ *  rate, so payment timing lumps smooth out while live Meta budget changes
+ *  still show up on the Meta line immediately.
  *
  *  EXCLUDED payees (`excludedPayees`, Settings > Finance; Apricot since
  *  2026-11-30) are listed at $0 so the omission is visible, whatever they
@@ -390,9 +397,41 @@ function isExcludedPayee(t: Describable, excluded: string[]): boolean {
  *
  * Revenue for the net figure is the running month prorated to a full month
  * (ten days in or more), else the last complete month. */
-export function normalizeBurn({ txns, revenue, adSpend, now, nowIdx, excludedPayees = [] }: {
+function adSpendInWindow(
+  byMonth: Map<number, number>,
+  windowFrom: number,
+  windowTo: number,
+  nowIdx: number,
+): number {
+  const startIdx = monthIndexOf(new Date(windowFrom).toISOString());
+  if (startIdx === null) return 0;
+  let total = 0;
+  for (let mi = startIdx; mi <= nowIdx; mi += 1) {
+    const ads = byMonth.get(mi) ?? 0;
+    if (ads <= 0) continue;
+    const mStart = Date.UTC(Math.floor(mi / 12), mi % 12, 1);
+    const mEnd = Date.UTC(Math.floor((mi + 1) / 12), (mi + 1) % 12, 1);
+    if (mi === nowIdx) {
+      // The running month's entry is already spend-to-date through `windowTo`.
+      const frac = windowFrom <= mStart
+        ? 1
+        : Math.max(0, windowTo - windowFrom) / Math.max(1, windowTo - mStart);
+      total += ads * frac;
+    } else {
+      const overlap = Math.max(0, Math.min(windowTo, mEnd) - Math.max(windowFrom, mStart));
+      total += ads * (overlap / (mEnd - mStart));
+    }
+  }
+  return total;
+}
+
+export function normalizeBurn({
+  txns, revenue, adSpend, now, nowIdx, excludedPayees = [],
+  cardPaidFromBankSince = CARD_PAID_FROM_MERCURY_SINCE,
+}: {
   txns: BankTxn[]; revenue: RevenueByMonth; adSpend?: AdSpendByMonth; now: Date; nowIdx: number;
   excludedPayees?: string[];
+  cardPaidFromBankSince?: number;
 }): NormalizedBurn | null {
   const to = now.getTime();
   const from = to - NORMALIZE_WINDOW_DAYS * DAY_MS;
@@ -471,8 +510,9 @@ export function normalizeBurn({ txns, revenue, adSpend, now, nowIdx, excludedPay
   };
 
   const lines: NormalizedLine[] = [];
-  let cardMonthly = 0;
+  let cardWindowTotal = 0;
   let cardPayments = 0;
+  let earliestCardMs = Infinity;
   for (const g of groups.values()) {
     const windowTotal = cents(g.costs.reduce((s, x) => s + x, 0));
     if (g.excluded) {
@@ -483,8 +523,9 @@ export function normalizeBurn({ txns, revenue, adSpend, now, nowIdx, excludedPay
       continue;
     }
     if (g.card) {
-      const r = byActual(g);
-      if (r) { cardMonthly += r.monthly; cardPayments = r.payments; }
+      cardWindowTotal += g.costs.reduce((s, x) => s + x, 0);
+      cardPayments += g.dates.length;
+      for (const d of g.dates) if (d < earliestCardMs) earliestCardMs = d;
       continue;
     }
     const r = g.normalized ? byCadence(g) : byActual(g);
@@ -509,12 +550,23 @@ export function normalizeBurn({ txns, revenue, adSpend, now, nowIdx, excludedPay
       lines.push({ category: META_ADS, payee: "Meta (spend reported by Meta Insights)", payments: 1, total: cents(last), cadenceDays: null, method: "ads", monthly: cents(adsMonthly), note: `${monthLabel(nowIdx - 1)}, the last complete month (too early in ${monthLabel(nowIdx)} to prorate)` });
     }
   }
-  if (cardMonthly > 0) {
-    const other = Math.max(0, cardMonthly - adsMonthly);
+  if (cardWindowTotal > 0) {
+    const cardStartMs = Date.UTC(
+      Math.floor(cardPaidFromBankSince / 12),
+      cardPaidFromBankSince % 12,
+      1,
+    );
+    const cardFrom = earliestCardMs >= cardStartMs ? Math.max(from, cardStartMs) : from;
+    const cardDays = Math.max(1, (to - cardFrom) / DAY_MS);
+    const adsInCardWindow = adsKnown
+      ? adSpendInWindow(adSpend!.byMonth, cardFrom, to, nowIdx)
+      : 0;
+    const otherTotal = Math.max(0, cardWindowTotal - adsInCardWindow);
+    const other = otherTotal * DAYS_PER_MONTH / cardDays;
     lines.push({
       category: CARD_OTHER, payee: "Chase card, less the Meta ads it carries", payments: cardPayments,
-      total: cents(cardMonthly), cadenceDays: null, method: "card_other", monthly: cents(other),
-      note: `${monthLabel(actualIdx)} card payments of ${money(cardMonthly)} less ${money(adsMonthly)}/mo of ads shown on the Meta line`,
+      total: cents(cardWindowTotal), cadenceDays: null, method: "card_other", monthly: cents(other),
+      note: `${cardPayments} card payment${cardPayments === 1 ? "" : "s"} of ${money(cardWindowTotal)} less ${money(adsInCardWindow)} of Meta ads over ${Math.round(cardDays)} days, spread to a monthly rate`,
     });
   }
   lines.sort((a, b) => b.monthly - a.monthly);
@@ -728,7 +780,9 @@ export function buildFinance({
     ? cents(mean(avgBasis.map((m) => m.expenses - (m.revenue ?? 0)))) : null;
 
   const current = out.at(-1);
-  const normalized = normalizeBurn({ txns, revenue, adSpend, now, nowIdx, excludedPayees });
+  const normalized = normalizeBurn({
+    txns, revenue, adSpend, now, nowIdx, excludedPayees, cardPaidFromBankSince,
+  });
 
   // Snapshot: one month's column, read as it stands. The month has to be on
   // the statement; a key for a month that is not falls back to the average.
