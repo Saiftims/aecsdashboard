@@ -45,62 +45,115 @@ export function isSalesPipeline(pipeline: string | null | undefined): boolean {
 }
 
 export const SALES_STAGES = {
+  qualifiedCold: "5656197329",
   /** Added 2026-10-13: every new Meta form fill lands here under Alex. */
   unqualified: "6219565278",
-  mql: "5242041534",
   expleeMql: "6640466117",
+  mql: "5242041534",
   attemptingContact: "5242041535",
   connected: "5656197328",
-  qualified: "5656197329",
-  noShowAfterDemo: "6640672966",
   demoScheduled: "5242041536",
+  demoNoShow: "6718840010",
+  /** RETIRING: "No show/No response after demo". Mixes people who missed a demo
+   * with people who went quiet after one; split into demoNoShow / postDemo. */
+  noShowAfterDemo: "6640672966",
   demoCompleted: "5603791089",
-  firstCaseIdentified: "5242041537",
-  firstCaseCommitted: "5656264907",
+  postDemo: "6718850291",
+  /** RETIRING: "Expected first case submission". */
+  expectedFirstCase: "6701649131",
+  onboardingScheduled: "6718840011",
+  onboardingNoShow: "6718840012",
+  onboardingCompleted: "6718840013",
   closedWon: "closedwon",
   closedLost: "closedlost",
+  notAFit: "6718840014",
+  firstCaseNurture: "6701650109",
   nurture: "5243024611",
   webinarRegistrations: "6640672965",
 } as const;
 
-export const SALES_STAGE_ORDER: string[] = [
-  SALES_STAGES.unqualified,
-  SALES_STAGES.mql,
-  SALES_STAGES.expleeMql,
-  SALES_STAGES.attemptingContact,
-  SALES_STAGES.connected,
-  SALES_STAGES.qualified,
-  SALES_STAGES.noShowAfterDemo,
-  SALES_STAGES.demoScheduled,
-  SALES_STAGES.demoCompleted,
-  SALES_STAGES.firstCaseIdentified,
-  SALES_STAGES.firstCaseCommitted,
-  SALES_STAGES.closedWon,
-  SALES_STAGES.closedLost,
-  SALES_STAGES.nurture,
-  SALES_STAGES.webinarRegistrations,
-];
+/** Board order in HubSpot (`pipeline_2027.py` in the agent repo sets it). */
+export const SALES_STAGE_ORDER: string[] = Object.values(SALES_STAGES);
+
+/** Stages being emptied: still labelled and counted, not offered for new moves. */
+export const RETIRING_STAGES = new Set<string>([
+  SALES_STAGES.noShowAfterDemo, SALES_STAGES.expectedFirstCase,
+]);
 
 export const SALES_STAGE_LABELS: Record<string, string> = {
+  [SALES_STAGES.qualifiedCold]: "Qualified Cold",
   [SALES_STAGES.unqualified]: "Unqualified Lead",
-  [SALES_STAGES.mql]: "New MQL",
   [SALES_STAGES.expleeMql]: "Explee MQL",
+  [SALES_STAGES.mql]: "New MQL",
   [SALES_STAGES.attemptingContact]: "Attempting Contact",
   [SALES_STAGES.connected]: "Connected",
-  [SALES_STAGES.qualified]: "Qualified",
-  [SALES_STAGES.noShowAfterDemo]: "No show/No response after demo",
   [SALES_STAGES.demoScheduled]: "Demo Scheduled",
+  [SALES_STAGES.demoNoShow]: "Demo No-Show",
+  [SALES_STAGES.noShowAfterDemo]: "No show/No response after demo",
   [SALES_STAGES.demoCompleted]: "Demo Completed",
-  [SALES_STAGES.firstCaseIdentified]: "First Case Identified",
-  [SALES_STAGES.firstCaseCommitted]: "First Case Committed",
+  [SALES_STAGES.postDemo]: "Post-Demo Follow-Up",
+  [SALES_STAGES.expectedFirstCase]: "Expected first case submission",
+  [SALES_STAGES.onboardingScheduled]: "Onboarding Scheduled",
+  [SALES_STAGES.onboardingNoShow]: "Onboarding No-Show",
+  [SALES_STAGES.onboardingCompleted]: "Onboarding Completed",
   [SALES_STAGES.closedWon]: "Closed Won",
   [SALES_STAGES.closedLost]: "Closed Lost",
+  [SALES_STAGES.notAFit]: "Not a Fit Right Now",
+  [SALES_STAGES.firstCaseNurture]: "First Case Submission - Nurture",
   [SALES_STAGES.nurture]: "Nurture",
   [SALES_STAGES.webinarRegistrations]: "Webinar registrations",
 };
 
-/** Virtual activation pipeline: stored in the `sw_activation_stage` deal
- * property because the current HubSpot tier allows only one deal pipeline. */
+/** How far a deal in each stage has PROVABLY got. One table for every funnel;
+ * the pages used to carry their own copies. Parked and lost stages count as a
+ * lead only, because the stage says nothing about how far the deal went. */
+export const FUNNEL = {
+  lead: 1, contacted: 2, connected: 3, demoBooked: 4, demoAttended: 5,
+  onboardingBooked: 6, onboarded: 7, won: 8,
+} as const;
+
+export const SALES_STAGE_RANK: Record<string, number> = {
+  [SALES_STAGES.mql]: FUNNEL.lead,
+  [SALES_STAGES.attemptingContact]: FUNNEL.contacted,
+  [SALES_STAGES.connected]: FUNNEL.connected,
+  [SALES_STAGES.demoScheduled]: FUNNEL.demoBooked,
+  [SALES_STAGES.demoNoShow]: FUNNEL.demoBooked,
+  [SALES_STAGES.demoCompleted]: FUNNEL.demoAttended,
+  [SALES_STAGES.postDemo]: FUNNEL.demoAttended,
+  [SALES_STAGES.expectedFirstCase]: FUNNEL.demoAttended,
+  [SALES_STAGES.onboardingScheduled]: FUNNEL.onboardingBooked,
+  [SALES_STAGES.onboardingNoShow]: FUNNEL.onboardingBooked,
+  [SALES_STAGES.onboardingCompleted]: FUNNEL.onboarded,
+  [SALES_STAGES.closedWon]: FUNNEL.won,
+  [SALES_STAGES.closedLost]: FUNNEL.lead,
+  [SALES_STAGES.notAFit]: FUNNEL.lead,
+  [SALES_STAGES.firstCaseNurture]: FUNNEL.lead,
+  [SALES_STAGES.nurture]: FUNNEL.lead,
+  // noShowAfterDemo is left out on purpose: an hourly job was filling it with
+  // contact-less deals, so it proves nothing until it has been emptied.
+};
+
+export const stageRank = (stage: string | null | undefined): number =>
+  SALES_STAGE_RANK[stage ?? ""] ?? 0;
+
+/** Deals somebody is expected to be working. */
+export const OPEN_SALES_STAGES = new Set<string>([
+  SALES_STAGES.qualifiedCold, SALES_STAGES.mql, SALES_STAGES.attemptingContact,
+  SALES_STAGES.connected, SALES_STAGES.demoScheduled, SALES_STAGES.demoNoShow,
+  SALES_STAGES.demoCompleted, SALES_STAGES.postDemo, SALES_STAGES.expectedFirstCase,
+  SALES_STAGES.onboardingScheduled, SALES_STAGES.onboardingNoShow,
+  SALES_STAGES.onboardingCompleted,
+]);
+
+/** Stages Alex owns outside California (mirror of ALEX_STAGES in config.py). A
+ * missed demo is his to re-book (owner, 2026-12-26). */
+export const ALEX_STAGES = new Set<string>([
+  SALES_STAGES.unqualified, SALES_STAGES.mql, SALES_STAGES.attemptingContact,
+  SALES_STAGES.connected, SALES_STAGES.demoNoShow,
+]);
+
+/** Older activation tracking, stored in the `sw_activation_stage` property of
+ * the SALES deal. The Customer Success pipeline above is what replaces it. */
 export const ACTIVATION_STAGES = [
   "handoff_pending",
   "onboarding_scheduled",

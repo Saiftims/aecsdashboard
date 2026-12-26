@@ -17,7 +17,8 @@ import {
 } from "@/lib/health";
 import { hsCreateObject, hsUpdateProperties, ASSOC } from "@/lib/hubspot/client";
 import { pushCaseNotes } from "@/lib/sync/case-notes";
-import { SALES_PIPELINE_ID, SALES_STAGES } from "@/lib/hubspot/stages";
+import { loadPaidFirms } from "@/lib/paid-firms";
+import { OPEN_SALES_STAGES, SALES_PIPELINE_ID, SALES_STAGES } from "@/lib/hubspot/stages";
 import { computeFirmUsage } from "@/lib/metrics";
 import { loadSettings } from "@/lib/settings";
 import { must, selectAll, supabaseService } from "@/lib/supabase/server";
@@ -27,12 +28,6 @@ const DAY = 24 * 60 * 60 * 1000;
 /** A case id minted by the platform, as opposed to a synthetic key we invent for
  * a hand-entered row (intake_..., manual_...). */
 const REAL_CASE_ID = /^case_[0-9a-fA-F]{8,}$/;
-
-const OPEN_SALES_STAGES = new Set<string>([
-  SALES_STAGES.mql, SALES_STAGES.attemptingContact, SALES_STAGES.connected,
-  SALES_STAGES.qualified, SALES_STAGES.demoScheduled, SALES_STAGES.demoCompleted,
-  SALES_STAGES.firstCaseIdentified, SALES_STAGES.firstCaseCommitted,
-]);
 
 interface CompanyLite {
   hubspot_id: string;
@@ -944,6 +939,7 @@ export async function computeRollups() {
     if (!d.company_hubspot_id) continue;
     dealsByCompany.set(d.company_hubspot_id, [...(dealsByCompany.get(d.company_hubspot_id) ?? []), d]);
   }
+  const { paid } = await loadPaidFirms({ companies: companies ?? [], deals: deals ?? [] });
   const existingHandoffCompanies = new Set((handoffs ?? []).map((h) => h.company_hubspot_id));
 
   // Signup dates (0003). Fetched separately + tolerantly so a not-yet-applied
@@ -1120,16 +1116,16 @@ export async function computeRollups() {
       }
     }
 
-    // ---- auto-advance sales deal to Closed Won on first real case ----
-    // A firm that has submitted a case is a won customer; its sales deal must
-    // not sit in an open stage. Close date = first case date. Supabase is updated
+    // ---- auto-advance sales deal to Closed Won: first case AND paid ----
+    // Closed Won means the firm has paid (owner, 2026-12-26); a first case on
+    // its own used to be enough. Close date = first case date. Supabase is updated
     // too so the dashboard reflects it without waiting for HubSpot's list-API to
     // re-index.
     // At most ONE deal per firm is ever auto-closed, and only a deal that already
     // existed when the case landed. A deal opened after that is a re-engagement or
     // duplicate: back-dating it to an old first case would double-count the win and
     // silently bury a live demo.
-    if (usage.firstCaseAt) {
+    if (usage.firstCaseAt && paid.has(company.hubspot_id)) {
       const alreadyWon = companyDeals.some((d) => d.stage === SALES_STAGES.closedWon);
       const firstCaseMs = new Date(usage.firstCaseAt).getTime();
       const eligible = alreadyWon ? [] : companyDeals

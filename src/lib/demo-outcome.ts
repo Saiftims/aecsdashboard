@@ -156,9 +156,12 @@ export function planOutcomeWrite(i: {
   curOutcome: string;
   /** Current HubSpot deal stage id (optional for backwards compatibility). */
   curStage?: string | null;
+  /** The `auto_stage_moves` setting. See `planAutoStage`. */
+  autoMoves?: boolean;
 }): { sw_demo_completed?: "true" | ""; sw_demo_outcome?: DemoOutcome | ""; dealstage?: string } {
   const out: { sw_demo_completed?: "true" | ""; sw_demo_outcome?: DemoOutcome | ""; dealstage?: string } = {};
   const inDemoCompleted = i.curStage === SALES_STAGES.demoCompleted;
+  if (i.autoMoves) return planAutoStage(i);
 
   if (i.verdict === "attended") {
     if (i.curOutcome !== "attended") out.sw_demo_outcome = "attended";
@@ -187,6 +190,54 @@ export function planOutcomeWrite(i: {
       return out;
     }
     if (!i.curCompleted && i.curOutcome !== "no_show") out.sw_demo_outcome = "no_show";
+  }
+  return out;
+}
+
+/** Stages a demo result may move a deal out of. Anything later, lost or parked
+ * was put there by a person and stays. */
+const BEFORE_DEMO_RESULT = new Set<string>([
+  SALES_STAGES.qualifiedCold, SALES_STAGES.unqualified, SALES_STAGES.expleeMql, SALES_STAGES.mql,
+  SALES_STAGES.attemptingContact, SALES_STAGES.connected, SALES_STAGES.demoScheduled,
+  SALES_STAGES.demoNoShow, SALES_STAGES.webinarRegistrations,
+]);
+
+/** Outcome writes with automatic stage moves on (owner, 2026-12-26).
+ *
+ * A move happens only in the run that RECORDS the fact, i.e. when
+ * `sw_demo_outcome` changes. The field is the memory: once it says no_show or
+ * attended, a rep who moves the deal by hand is never overruled. */
+function planAutoStage(i: {
+  verdict: DemoOutcome | null; hasUpcoming: boolean; curCompleted: boolean;
+  curOutcome: string; curStage?: string | null;
+}): { sw_demo_completed?: "true" | ""; sw_demo_outcome?: DemoOutcome | ""; dealstage?: string } {
+  const out: { sw_demo_completed?: "true" | ""; sw_demo_outcome?: DemoOutcome | ""; dealstage?: string } = {};
+  const stage = i.curStage ?? "";
+  if (i.verdict === "attended") {
+    if (i.curOutcome !== "attended") {
+      out.sw_demo_outcome = "attended";
+      if (BEFORE_DEMO_RESULT.has(stage)) out.dealstage = SALES_STAGES.demoCompleted;
+    }
+    if (!i.hasUpcoming && !i.curCompleted) out.sw_demo_completed = "true";
+    return out;
+  }
+  if (i.hasUpcoming) {
+    // Re-booked after missing one.
+    if (i.curOutcome === "no_show") {
+      out.sw_demo_outcome = "";
+      if (stage === SALES_STAGES.demoNoShow) out.dealstage = SALES_STAGES.demoScheduled;
+    }
+    return out;
+  }
+  if (i.verdict === "no_show" && i.curOutcome !== "no_show") {
+    if (stage === SALES_STAGES.demoCompleted) {
+      out.dealstage = SALES_STAGES.demoNoShow;
+      out.sw_demo_outcome = "no_show";
+      if (i.curCompleted) out.sw_demo_completed = "";
+    } else if (!i.curCompleted) {
+      out.sw_demo_outcome = "no_show";
+      if (BEFORE_DEMO_RESULT.has(stage)) out.dealstage = SALES_STAGES.demoNoShow;
+    }
   }
   return out;
 }

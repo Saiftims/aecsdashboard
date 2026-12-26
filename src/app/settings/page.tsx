@@ -120,6 +120,7 @@ export default async function SettingsPage() {
             </p>
             <SettingField settingKey="burn_method" type="text" label="Burn method (normalized / snapshot / average)" defaultValue={settings.burnMethod} />
             <SettingField settingKey="burn_basis_month" type="text" label='Snapshot month (YYYY-MM, e.g. "2026-11"), used only by the snapshot method' defaultValue={settings.burnBasisMonth} />
+            <SettingField settingKey="auto_stage_moves" type="text" label="Move HubSpot deals automatically on recorded facts: missed or attended demo, booked onboarding, payment, first case, cancellation (true or false)" defaultValue={String(settings.autoStageMoves)} />
             <SettingField settingKey="burn_excluded_payees" type="text" label="Payees excluded from burn going forward (comma-separated, matched on the start of the payee name; the income statement still shows them)" defaultValue={settings.burnExcludedPayees.join(", ")} />
           </CardBody>
         </Card>

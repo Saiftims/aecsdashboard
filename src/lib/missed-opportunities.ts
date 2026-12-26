@@ -146,15 +146,18 @@ const CLOSED_OR_EXCLUDED_STAGES = new Set<string>([
   SALES_STAGES.closedWon,
   SALES_STAGES.closedLost,
   SALES_STAGES.nurture,
+  SALES_STAGES.firstCaseNurture,
+  SALES_STAGES.notAFit,
   SALES_STAGES.unqualified,
 ]);
 
 const LATE_ACTIVE_STAGES = new Set<string>([
   SALES_STAGES.connected,
-  SALES_STAGES.qualified,
   SALES_STAGES.demoCompleted,
-  SALES_STAGES.firstCaseIdentified,
-  SALES_STAGES.firstCaseCommitted,
+  SALES_STAGES.postDemo,
+  SALES_STAGES.expectedFirstCase,
+  SALES_STAGES.onboardingNoShow,
+  SALES_STAGES.onboardingCompleted,
 ]);
 
 const EARLY_ACTIVE_STAGES = new Set<string>([
@@ -230,11 +233,14 @@ export function formatWaitDuration(ms: number): string {
 
 function stageRank(stage: string | null): number {
   switch (stage) {
-    case SALES_STAGES.firstCaseCommitted: return 7;
-    case SALES_STAGES.firstCaseIdentified: return 6;
-    case SALES_STAGES.demoCompleted: return 5;
-    case SALES_STAGES.demoScheduled: return 4;
-    case SALES_STAGES.qualified: return 3;
+    case SALES_STAGES.onboardingCompleted: return 7;
+    case SALES_STAGES.onboardingScheduled:
+    case SALES_STAGES.onboardingNoShow:
+    case SALES_STAGES.expectedFirstCase: return 6;
+    case SALES_STAGES.demoCompleted:
+    case SALES_STAGES.postDemo: return 5;
+    case SALES_STAGES.demoScheduled:
+    case SALES_STAGES.demoNoShow: return 4;
     case SALES_STAGES.connected: return 2;
     case SALES_STAGES.mql: return 1;
     case SALES_STAGES.attemptingContact: return 0;
@@ -534,7 +540,9 @@ export function detectMissedOpportunities(input: MissedOpportunitiesInput): Miss
   // 2. Demo no-shows not rebooked / not followed up (last 21d)
   // -------------------------------------------------------------------------
   for (const d of activeDeals) {
-    if (d.stage !== SALES_STAGES.demoScheduled || d.demoOutcome !== "no_show") continue;
+    const missed = d.stage === SALES_STAGES.demoNoShow ||
+      (d.stage === SALES_STAGES.demoScheduled && d.demoOutcome === "no_show");
+    if (!missed) continue;
     if (d.demoDateMs && d.demoDateMs > nowMs) continue;
     if (isScheduledToday(d.id, d.companyId, d.primaryContactId)) continue;
 

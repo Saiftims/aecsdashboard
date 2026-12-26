@@ -213,7 +213,7 @@ export async function investorFeed(): Promise<InvestorFeed> {
   }
 
   // "Initial contact": a sales deal created in the month that got past MQL.
-  const notContacted = new Set<string>([SALES_STAGES.unqualified, SALES_STAGES.mql, SALES_STAGES.nurture, SALES_STAGES.closedLost]);
+  const notContacted = new Set<string>([SALES_STAGES.unqualified, SALES_STAGES.mql, SALES_STAGES.nurture, SALES_STAGES.firstCaseNurture, SALES_STAGES.notAFit, SALES_STAGES.closedLost]);
   const passedMql = new Set<string>(SALES_STAGE_ORDER.filter((s) => !notContacted.has(s)));
   const contactedBy = new Map<string, number>();
   for (const d of salesDeals) {

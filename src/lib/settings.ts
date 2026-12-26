@@ -53,6 +53,10 @@ export interface GtmSettings {
    * Case-insensitive match on the start of the payee / counterparty name.
    * The income statement still shows what they were paid. */
   burnExcludedPayees: string[];
+  /** Whether the syncs may move deal STAGES on recorded facts (missed or
+   * attended demo, booked onboarding, payment, first case, cancellation).
+   * Off until the owner has approved the move of the existing deals. */
+  autoStageMoves: boolean;
   /** Paid-ads spend for the current month and the share of MQLs (and so of new
    * subscribers) those ads get credit for. Drives CAC in the unit economics. */
   monthlyAdSpend: number;
@@ -134,6 +138,7 @@ export const DEFAULT_SETTINGS: GtmSettings = {
   burnMethod: "normalized",
   burnBasisMonth: "2026-11",
   burnExcludedPayees: ["Apricot"],
+  autoStageMoves: false,
   monthlyAdSpend: 7500,
   adSpendByMonth: { "2026-07": 5856, "2026-08": 7718, "2026-09": 4810 },
   adLeadSharePct: 95,
@@ -189,6 +194,7 @@ const KEY_MAP: Record<string, keyof GtmSettings> = {
   burn_method: "burnMethod",
   burn_basis_month: "burnBasisMonth",
   burn_excluded_payees: "burnExcludedPayees",
+  auto_stage_moves: "autoStageMoves",
   monthly_ad_spend: "monthlyAdSpend",
   ad_spend_by_month: "adSpendByMonth",
   ad_lead_share_pct: "adLeadSharePct",
@@ -249,6 +255,7 @@ export async function loadSettings(): Promise<GtmSettings> {
     ? String(out.burnBasisMonth).trim() : "";
   const method = String(out.burnMethod ?? "").trim().toLowerCase();
   out.burnMethod = method === "snapshot" || method === "average" ? method : "normalized";
+  out.autoStageMoves = String(out.autoStageMoves ?? "").trim().toLowerCase() === "true";
   // A JSON array or a comma-separated string; blanks dropped. An empty
   // string means "exclude nobody", so it is NOT replaced by the default.
   {

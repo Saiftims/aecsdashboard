@@ -71,6 +71,10 @@ const DEAL_PROPS = [
   "sw_cases_last_30_days", "sw_cases_lifetime", "sw_usage_status",
   "sw_health_score", "sw_at_risk_reason", "sw_reactivation_status",
   "sw_handoff_summary", "sw_demo_recording_url",
+  // Commercial status and onboarding, tracked apart from the stage (2026-12-26).
+  "sw_plan_discussed", "sw_plan_chosen", "sw_account_invited_date",
+  "sw_payment_link_sent_date", "sw_payment_received_date", "sw_agreement_executed_date",
+  "sw_onboarding_appointment", "sw_onboarding_outcome", "sw_billed_outside_stripe",
   // When the deal entered its CURRENT stage. The per-stage-id variants
   // (hs_v2_date_entered_<stageId>) do not exist on this portal; this generic
   // one does, and dates hand-moved Demo Completed deals for demo stamping.

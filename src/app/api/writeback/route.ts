@@ -17,7 +17,7 @@ import { logAudit } from "@/lib/audit";
 import {
   ASSOC, hsCreateObject, hsUpdateProperties, type WriteResult,
 } from "@/lib/hubspot/client";
-import { ACTIVATION_STAGES, SALES_STAGES } from "@/lib/hubspot/stages";
+import { ACTIVATION_STAGES, SALES_STAGE_LABELS, SALES_STAGES } from "@/lib/hubspot/stages";
 import { currentAppUser, supabaseService } from "@/lib/supabase/server";
 
 const nextStepSchema = z.object({
@@ -155,7 +155,9 @@ export async function POST(req: Request) {
         dealstage: input.stage,
       });
       if (result.ok) {
-        await sb.from("deals").update({ stage: input.stage })
+        await sb.from("deals").update({
+          stage: input.stage, stage_label: SALES_STAGE_LABELS[input.stage] ?? input.stage,
+        })
           .eq("hubspot_id", input.dealId);
       }
       break;

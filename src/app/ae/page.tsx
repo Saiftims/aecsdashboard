@@ -57,28 +57,28 @@ export default async function AePage() {
         <Stat label="LinkedIn (7d)" value={metrics.linkedin} href="/drill/linkedin_7d" />
         <Stat label="In-person visits (7d)" value={metrics.inPersonVisits} href="/drill/visits_7d" />
         <Stat label="Connected convos (7d)" value={metrics.connected} href="/drill/connected_7d" />
-        <Stat label="Qualified (open)" value={metrics.qualified} href="/drill/qualified" />
+        <Stat label="Post-demo follow-up" value={metrics.postDemo} sub="interested, no onboarding yet" href="/drill/post_demo" />
         <Stat label="Demos booked" value={metrics.demosBooked} href="/drill/demos_booked" />
         <Stat label="Demos completed" value={metrics.demosCompleted} href="/drill/demos_completed" />
         <Stat label="Demo no-shows (7d)" value={metrics.demoNoShows} href="/drill/demo_noshows_7d" />
         <Stat
-          label="First-case commitments"
-          value={metrics.firstCaseCommitments}
+          label="Onboarding scheduled"
+          value={metrics.onboardingScheduled}
           tone="good"
-          sub="committed, no case yet"
-          href="/drill/first_case_commitments"
+          href="/drill/onboarding_scheduled"
         />
         <Stat
-          label="First cases identified"
-          value={metrics.firstCasesIdentified}
-          sub="1 case in motion"
-          href="/drill/first_cases_identified"
+          label="Onboarding no-shows"
+          value={metrics.onboardingNoShows}
+          tone={metrics.onboardingNoShows ? "warn" : "good"}
+          sub="to re-book"
+          href="/drill/onboarding_no_shows"
         />
         <Stat
           label="Firms closed"
           value={metrics.newFirmsClosed}
           tone="good"
-          sub="closed won (3+ cases)"
+          sub="closed won"
           href="/drill/firms_closed"
         />
         <Stat label="Revenue closed" value={`$${Math.round(metrics.revenueClosed).toLocaleString()}`} href="/drill/firms_closed" />

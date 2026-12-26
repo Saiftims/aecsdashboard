@@ -22,17 +22,15 @@
  * the `ae` role, blank = self-serve, anyone else = another rep.
  */
 import { collectLeads, type Lead, type LeadSource } from "@/lib/leads";
-import { SALES_PIPELINE_ID, SALES_STAGES } from "@/lib/hubspot/stages";
+import { FUNNEL, SALES_PIPELINE_ID, SALES_STAGE_ORDER, stageRank } from "@/lib/hubspot/stages";
 import { roleOf } from "@/lib/rep-activity";
 import { loadSettings, type GtmSettings } from "@/lib/settings";
 import { selectAll } from "@/lib/supabase/server";
 
 export const QUALIFIED_SOURCES: readonly LeadSource[] = ["metaForm", "website", "waitList"];
 
-const DEMO_STAGES = new Set<string>([
-  SALES_STAGES.demoScheduled, SALES_STAGES.demoCompleted, SALES_STAGES.firstCaseIdentified,
-  SALES_STAGES.firstCaseCommitted, SALES_STAGES.closedWon,
-]);
+const DEMO_STAGES = new Set<string>(
+  SALES_STAGE_ORDER.filter((s) => stageRank(s) >= FUNNEL.demoBooked));
 
 export type BookedBy = "ae" | "self" | "other" | "pending";
 

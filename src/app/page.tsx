@@ -46,8 +46,8 @@ export default async function ExecutivePage() {
           <Stat label="Contact rate" value={kpis.contactRate === null ? "-" : `${kpis.contactRate}%`} />
           <Stat label="Demo booking rate" value={kpis.demoBookingRate === null ? "-" : `${kpis.demoBookingRate}%`} />
           <Stat label="Demo completion" value={kpis.demoCompletionRate === null ? "-" : `${kpis.demoCompletionRate}%`} />
-          <Stat label="Qualified (open)" value={kpis.qualifiedOpen} href="/drill/qualified" />
-          <Stat label="First-case commitments" value={kpis.firstCaseCommitted} href="/drill/first_case_commitments" />
+          <Stat label="Post-demo follow-up" value={kpis.postDemoOpen} href="/drill/post_demo" />
+          <Stat label="Onboarding scheduled" value={kpis.onboardingScheduled} href="/drill/onboarding_scheduled" />
           <Stat label="New firms this month" value={kpis.newFirmsThisMonth} tone="good" href="/drill/firms_closed" />
           <Stat label="Pipeline value (est)" value={fmtMoney(kpis.pipelineValue)} href="/drill/leads_assigned" />
           <Stat

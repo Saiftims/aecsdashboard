@@ -29,10 +29,9 @@ const FUNNEL_HREF: Record<string, string> = {
   "Leads": "/drill/funnel_leads",
   "Contacted": "/drill/funnel_contacted",
   "Connected": "/drill/funnel_connected",
-  "Demo Scheduled": "/drill/funnel_demo_scheduled",
-  "Demo Completed": "/drill/funnel_demo_completed",
-  "First Case Identified": "/drill/funnel_first_case_identified",
-  "First Case Committed": "/drill/funnel_first_case_committed",
+  "Demo Booked": "/drill/funnel_demo_booked",
+  "Demo Attended": "/drill/funnel_demo_attended",
+  "Onboarding Booked": "/drill/funnel_onboarding_booked",
   "Closed Won": "/drill/funnel_closed_won",
 };
 

@@ -3,7 +3,7 @@
 import { differenceInDays, subDays } from "date-fns";
 import { bucketOf, isOutreach, isSms } from "@/lib/activity-channels";
 import { demosPerLeadReport, pctOf } from "@/lib/demos-per-lead";
-import { SALES_STAGE_LABELS, SALES_STAGES } from "@/lib/hubspot/stages";
+import { FUNNEL, SALES_STAGE_LABELS, SALES_STAGES, stageRank } from "@/lib/hubspot/stages";
 import { LEAD_SOURCES, leadsReport } from "@/lib/leads";
 import { CHANNEL_WORD, fmtHours, speedToLeadReport } from "@/lib/speed-to-lead";
 import { loadSettings } from "@/lib/settings";
@@ -97,7 +97,7 @@ const EMAIL_DIRECTIONS: Record<string, string> = {
 
 function dealRow(ctx: Ctx, d: DealRow, subtitle?: string): DrillRow {
   // Demos: prefer the Calendly-synced demo date over deal creation date.
-  const when = (d.stage === SALES_STAGES.demoScheduled || d.stage === SALES_STAGES.demoCompleted)
+  const when = (d.stage === SALES_STAGES.demoScheduled || d.stage === SALES_STAGES.demoNoShow || d.stage === SALES_STAGES.demoCompleted)
     ? (d.properties?.sw_demo_date ?? d.hs_created_at)
     : d.hs_created_at;
   // Next step: the manually-set property wins; else the soonest open task;
@@ -149,20 +149,6 @@ const stageMetric = (stageId: string) => (ctx: Ctx) =>
   ctx.deals.filter((d) => d.stage === stageId).map((d) => dealRow(ctx, d));
 
 // ---- 7-day funnel cohort drill-downs --------------------------------------
-const FUNNEL_RANK: Record<string, number> = {
-  [SALES_STAGES.mql]: 1,
-  [SALES_STAGES.attemptingContact]: 2,
-  [SALES_STAGES.connected]: 3,
-  [SALES_STAGES.qualified]: 4,
-  [SALES_STAGES.demoScheduled]: 5,
-  [SALES_STAGES.demoCompleted]: 6,
-  [SALES_STAGES.firstCaseIdentified]: 7,
-  [SALES_STAGES.firstCaseCommitted]: 8,
-  [SALES_STAGES.closedWon]: 9,
-  [SALES_STAGES.closedLost]: 1,
-  [SALES_STAGES.nurture]: 1,
-};
-
 function cohort(ctx: Ctx): DealRow[] {
   const weekAgo = subDays(ctx.now, 7);
   return ctx.deals.filter(
@@ -172,7 +158,7 @@ function cohort(ctx: Ctx): DealRow[] {
 
 const funnelReached = (rank: number, label: string) => (ctx: Ctx) =>
   cohort(ctx)
-    .filter((d) => (FUNNEL_RANK[d.stage ?? ""] ?? 0) >= rank)
+    .filter((d) => stageRank(d.stage) >= rank)
     .map((d) => dealRow(ctx, d, `${d.stage_label} · reached ${label}`));
 
 const METRICS: Record<string, { label: string; rows: (ctx: Ctx) => DrillRow[] }> = {
@@ -216,22 +202,16 @@ const METRICS: Record<string, { label: string; rows: (ctx: Ctx) => DrillRow[] }>
       .sort((a, b) => (b.properties?.sw_demo_date ?? "").localeCompare(a.properties?.sw_demo_date ?? ""))
       .map((d) => dealRow(ctx, d, `No-show on ${(d.properties?.sw_demo_date ?? "").slice(0, 10)} - re-book`)),
   },
-  qualified: { label: "Qualified (open)", rows: stageMetric(SALES_STAGES.qualified) },
+  post_demo: { label: "Post-Demo Follow-Up", rows: stageMetric(SALES_STAGES.postDemo) },
   demos_booked: { label: "Demos booked", rows: stageMetric(SALES_STAGES.demoScheduled) },
   demos_completed: {
     label: "Demos completed",
-    rows: (ctx) => {
-      const order: string[] = [
-        SALES_STAGES.demoCompleted, SALES_STAGES.firstCaseIdentified,
-        SALES_STAGES.firstCaseCommitted, SALES_STAGES.closedWon,
-      ];
-      return ctx.deals
-        .filter((d) => order.includes(d.stage ?? ""))
-        .map((d) => dealRow(ctx, d));
-    },
+    rows: (ctx) => ctx.deals
+      .filter((d) => stageRank(d.stage) >= FUNNEL.demoAttended)
+      .map((d) => dealRow(ctx, d)),
   },
-  first_cases_identified: { label: "First cases identified", rows: stageMetric(SALES_STAGES.firstCaseIdentified) },
-  first_case_commitments: { label: "First-case commitments", rows: stageMetric(SALES_STAGES.firstCaseCommitted) },
+  onboarding_scheduled: { label: "Onboarding scheduled", rows: stageMetric(SALES_STAGES.onboardingScheduled) },
+  onboarding_no_shows: { label: "Onboarding no-shows", rows: stageMetric(SALES_STAGES.onboardingNoShow) },
   firms_closed: { label: "Firms closed", rows: stageMetric(SALES_STAGES.closedWon) },
   overdue_tasks: {
     label: "Overdue tasks (no touch since due, no upcoming demo)",
@@ -281,11 +261,10 @@ const METRICS: Record<string, { label: string; rows: (ctx: Ctx) => DrillRow[] }>
     rows: (ctx) => cohort(ctx).filter((d) => ctx.lastTouch(d) !== null)
       .map((d) => dealRow(ctx, d, "touched")),
   },
-  funnel_connected: { label: "Connected (this week's leads)", rows: funnelReached(3, "Connected") },
-  funnel_demo_scheduled: { label: "Demo Scheduled (this week's leads)", rows: funnelReached(5, "Demo Scheduled") },
-  funnel_demo_completed: { label: "Demo Completed (this week's leads)", rows: funnelReached(6, "Demo Completed") },
-  funnel_first_case_identified: { label: "First Case Identified (this week's leads)", rows: funnelReached(7, "First Case Identified") },
-  funnel_first_case_committed: { label: "First Case Committed (this week's leads)", rows: funnelReached(8, "First Case Committed") },
+  funnel_connected: { label: "Connected (this week's leads)", rows: funnelReached(FUNNEL.connected, "Connected") },
+  funnel_demo_booked: { label: "Demo booked (this week's leads)", rows: funnelReached(FUNNEL.demoBooked, "Demo Booked") },
+  funnel_demo_attended: { label: "Demo attended (this week's leads)", rows: funnelReached(FUNNEL.demoAttended, "Demo Attended") },
+  funnel_onboarding_booked: { label: "Onboarding booked (this week's leads)", rows: funnelReached(FUNNEL.onboardingBooked, "Onboarding Booked") },
   funnel_closed_won: {
     label: "Closed Won (this week's leads)",
     rows: (ctx) => cohort(ctx).filter((d) => d.stage === SALES_STAGES.closedWon)

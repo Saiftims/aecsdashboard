@@ -6,7 +6,7 @@ import {
   OTHER_CHANNELS, bucketOf, isSms, placedByHubSpot, type OtherChannel,
 } from "@/lib/activity-channels";
 import {
-  SALES_STAGES, hubspotDealUrl, type ActivationStage,
+  FUNNEL, OPEN_SALES_STAGES, SALES_STAGES, hubspotDealUrl, stageRank, type ActivationStage,
 } from "@/lib/hubspot/stages";
 import {
   activityTodayFor, buildRoleActivity, callsTodayFor, fetchRepSources,
@@ -316,33 +316,13 @@ export async function fetchCore() {
   return { settings, deals, companies, contacts, activities };
 }
 
-const OPEN_SALES_STAGES = new Set<string>([
-  SALES_STAGES.mql, SALES_STAGES.attemptingContact, SALES_STAGES.connected,
-  SALES_STAGES.qualified, SALES_STAGES.demoScheduled, SALES_STAGES.demoCompleted,
-  SALES_STAGES.firstCaseIdentified, SALES_STAGES.firstCaseCommitted,
-]);
-
 export function isOpenSalesDeal(d: DealRow): boolean {
   return OPEN_SALES_STAGES.has(d.stage ?? "");
 }
 
-const STAGE_REACHED_ORDER: string[] = [
-  SALES_STAGES.mql, SALES_STAGES.attemptingContact, SALES_STAGES.connected,
-  SALES_STAGES.qualified, SALES_STAGES.demoScheduled, SALES_STAGES.demoCompleted,
-  SALES_STAGES.firstCaseIdentified, SALES_STAGES.firstCaseCommitted,
-  SALES_STAGES.closedWon,
-];
-
-/** Deals at-or-past a funnel stage (closed-won counts as passing everything). */
-function reachedAtLeast(d: DealRow, stageId: string): boolean {
-  if (d.stage === SALES_STAGES.closedWon) return true;
-  if (d.stage === SALES_STAGES.closedLost || d.stage === SALES_STAGES.nurture) {
-    return false; // terminal without full history; conservative
-  }
-  const cur = STAGE_REACHED_ORDER.indexOf(d.stage ?? "");
-  const want = STAGE_REACHED_ORDER.indexOf(stageId);
-  return cur >= 0 && want >= 0 && cur >= want;
-}
+/** Deals at-or-past a funnel step (closed-won counts as passing everything;
+ * lost and parked deals count as a lead only - see SALES_STAGE_RANK). */
+const reachedAtLeast = (d: DealRow, step: number): boolean => stageRank(d.stage) >= step;
 
 /** A "meaningful touch" = real outreach: calls, meetings, emails, or notes
  * explicitly logged through the quick logger ([type:...] marker). Excludes
@@ -474,11 +454,11 @@ export async function execOverview() {
 
   const funnel = [
     { label: "MQL", count: deals.length },
-    { label: "Contacted", count: deals.filter((d) => reachedAtLeast(d, SALES_STAGES.attemptingContact)).length },
-    { label: "Connected", count: deals.filter((d) => reachedAtLeast(d, SALES_STAGES.connected)).length },
-    { label: "Qualified", count: deals.filter((d) => reachedAtLeast(d, SALES_STAGES.qualified)).length },
-    { label: "Demo", count: deals.filter((d) => reachedAtLeast(d, SALES_STAGES.demoScheduled)).length },
-    { label: "First Case Committed", count: deals.filter((d) => reachedAtLeast(d, SALES_STAGES.firstCaseCommitted)).length },
+    { label: "Contacted", count: deals.filter((d) => reachedAtLeast(d, FUNNEL.contacted)).length },
+    { label: "Connected", count: deals.filter((d) => reachedAtLeast(d, FUNNEL.connected)).length },
+    { label: "Demo Booked", count: deals.filter((d) => reachedAtLeast(d, FUNNEL.demoBooked)).length },
+    { label: "Demo Attended", count: deals.filter((d) => reachedAtLeast(d, FUNNEL.demoAttended)).length },
+    { label: "Onboarding Booked", count: deals.filter((d) => reachedAtLeast(d, FUNNEL.onboardingBooked)).length },
     { label: "Closed Won", count: deals.filter((d) => d.stage === SALES_STAGES.closedWon).length },
   ];
 
@@ -538,13 +518,10 @@ export async function execOverview() {
       newLeads7d,
       medianSpeedToLeadHours: median(speedSamples),
       contactRate: pct(funnel[1].count, funnel[0].count),
-      demoBookingRate: pct(funnel[4].count, funnel[0].count),
-      demoCompletionRate: pct(
-        deals.filter((d) => reachedAtLeast(d, SALES_STAGES.demoCompleted)).length,
-        funnel[4].count,
-      ),
-      qualifiedOpen: deals.filter((d) => d.stage === SALES_STAGES.qualified).length,
-      firstCaseCommitted: deals.filter((d) => d.stage === SALES_STAGES.firstCaseCommitted).length,
+      demoBookingRate: pct(funnel[3].count, funnel[0].count),
+      demoCompletionRate: pct(funnel[4].count, funnel[3].count),
+      postDemoOpen: deals.filter((d) => d.stage === SALES_STAGES.postDemo).length,
+      onboardingScheduled: deals.filter((d) => d.stage === SALES_STAGES.onboardingScheduled).length,
       newFirmsThisMonth: wonThisMonth.length,
       newCustomersThisMonth,
       pipelineValue,
@@ -765,8 +742,14 @@ export async function aeDashboard(ownerId?: string | null) {
     if (d.stage === SALES_STAGES.demoCompleted && !covered(d)) {
       push(5, "Post-demo follow-ups", d, "Demo done - send follow-up + next step");
     }
-    if (d.stage === SALES_STAGES.qualified && !covered(d)) {
-      push(6, "Qualified without future task", d, "Qualified deal has no future task");
+    if (d.stage === SALES_STAGES.postDemo && !covered(d)) {
+      push(5, "Post-demo follow-ups", d, "Interested after the demo - book the onboarding");
+    }
+    if (d.stage === SALES_STAGES.demoNoShow && !covered(d)) {
+      push(6, "No-shows to re-book", d, "Missed the demo and has not re-booked");
+    }
+    if (d.stage === SALES_STAGES.onboardingNoShow && !covered(d)) {
+      push(6, "No-shows to re-book", d, "Missed the onboarding and has not re-booked");
     }
   }
   for (const d of stalled) {
@@ -809,12 +792,12 @@ export async function aeDashboard(ownerId?: string | null) {
       ).length,
       inPersonVisits: typeCount("in_person_visit"),
       connected: weekActs.filter((a) => a.outcome === "connected").length,
-      qualified: salesDeals.filter((d) => d.stage === SALES_STAGES.qualified).length,
+      postDemo: salesDeals.filter((d) => d.stage === SALES_STAGES.postDemo).length,
       demosBooked: salesDeals.filter((d) => d.stage === SALES_STAGES.demoScheduled).length,
-      demosCompleted: salesDeals.filter((d) => reachedAtLeast(d, SALES_STAGES.demoCompleted)).length,
+      demosCompleted: salesDeals.filter((d) => reachedAtLeast(d, FUNNEL.demoAttended)).length,
       demoNoShows: salesDeals.filter((d) => isRecentNoShow(d, now)).length,
-      firstCasesIdentified: salesDeals.filter((d) => d.stage === SALES_STAGES.firstCaseIdentified).length,
-      firstCaseCommitments: salesDeals.filter((d) => d.stage === SALES_STAGES.firstCaseCommitted).length,
+      onboardingScheduled: salesDeals.filter((d) => d.stage === SALES_STAGES.onboardingScheduled).length,
+      onboardingNoShows: salesDeals.filter((d) => d.stage === SALES_STAGES.onboardingNoShow).length,
       newFirmsClosed: salesDeals.filter((d) => d.stage === SALES_STAGES.closedWon).length,
       revenueClosed: salesDeals
         .filter((d) => d.stage === SALES_STAGES.closedWon)
@@ -831,20 +814,6 @@ export async function aeDashboard(ownerId?: string | null) {
 // ---------------------------------------------------------------------------
 // 7-day activity + funnel report (drill target from the Today cards).
 // ---------------------------------------------------------------------------
-const STAGE_RANK: Record<string, number> = {
-  [SALES_STAGES.mql]: 1,
-  [SALES_STAGES.attemptingContact]: 2,
-  [SALES_STAGES.connected]: 3,
-  [SALES_STAGES.qualified]: 4,
-  [SALES_STAGES.demoScheduled]: 5,
-  [SALES_STAGES.demoCompleted]: 6,
-  [SALES_STAGES.firstCaseIdentified]: 7,
-  [SALES_STAGES.firstCaseCommitted]: 8,
-  [SALES_STAGES.closedWon]: 9,
-  [SALES_STAGES.closedLost]: 1, // was a lead; no reliable progress history
-  [SALES_STAGES.nurture]: 1,
-};
-
 export interface FunnelStep {
   label: string;
   count: number;
@@ -945,8 +914,7 @@ export async function activityReport(ownerId?: string | null) {
   const cohort = deals.filter(
     (d) => mine(d) && d.hs_created_at && new Date(d.hs_created_at) >= weekAgo,
   );
-  const rank = (d: DealRow) => STAGE_RANK[d.stage ?? ""] ?? 0;
-  const reached = (r: number) => cohort.filter((d) => rank(d) >= r).length;
+  const reached = (step: number) => cohort.filter((d) => stageRank(d.stage) >= step).length;
 
   // Funnel is stage-progression based end-to-end (each step = deals that
   // REACHED at least that stage), so it is monotonically non-increasing.
@@ -954,13 +922,11 @@ export async function activityReport(ownerId?: string | null) {
   // funnel non-monotonic (e.g. Contacted < Connected -> >100% conversion).
   const steps: { label: string; count: number }[] = [
     { label: "Leads", count: cohort.length },
-    { label: "Contacted", count: reached(2) },
-    { label: "Connected", count: reached(3) },
-    { label: "Qualified", count: reached(4) },
-    { label: "Demo Scheduled", count: reached(5) },
-    { label: "Demo Completed", count: reached(6) },
-    { label: "First Case Identified", count: reached(7) },
-    { label: "First Case Committed", count: reached(8) },
+    { label: "Contacted", count: reached(FUNNEL.contacted) },
+    { label: "Connected", count: reached(FUNNEL.connected) },
+    { label: "Demo Booked", count: reached(FUNNEL.demoBooked) },
+    { label: "Demo Attended", count: reached(FUNNEL.demoAttended) },
+    { label: "Onboarding Booked", count: reached(FUNNEL.onboardingBooked) },
     { label: "Closed Won", count: cohort.filter((d) => d.stage === SALES_STAGES.closedWon).length },
   ];
   const top = steps[0].count || 1;

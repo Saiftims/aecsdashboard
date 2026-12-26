@@ -5,7 +5,7 @@ import { useRouter } from "next/navigation";
 import { useState } from "react";
 import { Button, Callout, Card, CardBody, CardHeader, Empty, Field, Pills, inputCls } from "@/components/ui";
 import {
-  ACTIVATION_STAGE_LABELS, ACTIVATION_STAGES, SALES_STAGE_LABELS, SALES_STAGE_ORDER,
+  ACTIVATION_STAGE_LABELS, ACTIVATION_STAGES, RETIRING_STAGES, SALES_STAGE_LABELS, SALES_STAGE_ORDER,
 } from "@/lib/hubspot/stages";
 
 // Channel order mirrors how a rep works a lead: phone, inbox, text, then the
@@ -25,7 +25,7 @@ const TYPE_LABELS: Record<string, string> = {
 };
 const AE_OUTCOMES = ["no_answer", "voicemail_left", "connected", "qualified",
   "disqualified", "demo_booked", "demo_completed", "follow_up_required",
-  "first_case_identified", "first_case_committed", "closed_won", "closed_lost"];
+  "onboarding_booked", "not_a_fit", "closed_won", "closed_lost"];
 const CS_OUTCOMES = ["handoff_accepted", "onboarding_scheduled",
   "onboarding_completed", "first_case_identified", "first_case_submitted",
   "first_result_reviewed", "training_completed", "usage_follow_up",
@@ -200,7 +200,7 @@ export function FirmActions(p: Props) {
               <Field label="Sales stage">
                 <div className="flex gap-2">
                   <select name="stage" defaultValue={p.currentStage} className={inputCls}>
-                    {SALES_STAGE_ORDER.map((s) => (
+                    {SALES_STAGE_ORDER.filter((s) => !RETIRING_STAGES.has(s) || s === p.currentStage).map((s) => (
                       <option key={s} value={s}>{SALES_STAGE_LABELS[s]}</option>
                     ))}
                   </select>

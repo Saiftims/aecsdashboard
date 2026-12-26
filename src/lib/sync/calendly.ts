@@ -48,6 +48,7 @@ import {
 } from "@/lib/demo-outcome";
 import { hsClearProperties, hsDelete, hsUpdateProperties } from "@/lib/hubspot/client";
 import { SALES_STAGE_LABELS, SALES_STAGES } from "@/lib/hubspot/stages";
+import { loadSettings } from "@/lib/settings";
 import { must, selectAll, supabaseService } from "@/lib/supabase/server";
 
 const BASE = "https://api.calendly.com";
@@ -76,19 +77,27 @@ export function isInterviewEvent(ev: CalendlyEvent): boolean {
     INTERVIEW_HOSTS.has(m.user ?? "") || INTERVIEW_HOSTS.has((m.user_email ?? "").toLowerCase()));
 }
 
+/** An onboarding / case-submission call is not a demo: it must not re-date the
+ * demo or count as one. Chris's "Case Submission Call" is the one link the team
+ * uses; one-off events are recognised by name. */
+export const ONBOARDING_EVENT_TYPES = new Set<string>([
+  "https://api.calendly.com/event_types/6b6dbd7d-29b7-420c-bfb2-d2c139fc6385",
+]);
+export function isOnboardingEvent(ev: { event_type?: string; name?: string }): boolean {
+  return ONBOARDING_EVENT_TYPES.has(ev.event_type ?? "") || /\bonboarding\b|\bcase submission\b/i.test(ev.name ?? "");
+}
+
 /** Deals a candidate may hold and still be purged: nothing a human has
  * progressed. Demo Completed or later means someone ran a demo - review. */
 const PURGEABLE_STAGES = new Set<string>([
   SALES_STAGES.unqualified, SALES_STAGES.mql, SALES_STAGES.attemptingContact,
-  SALES_STAGES.connected, SALES_STAGES.qualified, SALES_STAGES.demoScheduled,
+  SALES_STAGES.connected, SALES_STAGES.qualifiedCold, SALES_STAGES.demoScheduled,
+  SALES_STAGES.demoNoShow,
 ]);
 
-/** Deals past Demo Completed always had their demo and are never moved back. */
-const BEYOND_DEMO_STAGES = new Set<string>([
-  SALES_STAGES.firstCaseIdentified,
-  SALES_STAGES.firstCaseCommitted,
-  SALES_STAGES.closedWon,
-]);
+/** Stages that say the demo happened. The onboarding stages do not: someone can
+ * miss a demo and still book an onboarding, and that is not attendance. */
+const BEYOND_DEMO_STAGES = new Set<string>([SALES_STAGES.postDemo, SALES_STAGES.closedWon]);
 
 /** Consumer email domains excluded from firm-domain Read.ai participant matching. */
 const CONSUMER_DOMAINS = new Set<string>([
@@ -121,12 +130,15 @@ export interface BookedSlot {
   hosts: string[];
 }
 
+interface Booked { name: string; nextUpcoming: Date | null; lastPast: Date | null; slots: BookedSlot[] }
+
 interface CalendlyEvent {
   uri: string;
   start_time: string;
   end_time?: string;
   status: string;
   event_type?: string;
+  name?: string;
   event_memberships?: { user?: string; user_email?: string; user_name?: string }[];
 }
 
@@ -327,11 +339,12 @@ export interface DemoJudgement {
   curCompleted: boolean;
   curOutcome: string;
   moveBackToBooked?: boolean;
+  moveTo?: string | null;
 }
 
 /** `dryRun` judges every booking and returns the list without writing to
  * HubSpot or the cache and without purging interviews - for a review script. */
-export async function syncCalendly(opts: { dryRun?: boolean } = {}) {
+export async function syncCalendly(opts: { dryRun?: boolean; autoMoves?: boolean } = {}) {
   const org = (process.env.CALENDLY_ORG ?? "").trim();
   if (!org) throw new Error("CALENDLY_ORG not configured");
   const sb = supabaseService();
@@ -380,7 +393,8 @@ export async function syncCalendly(opts: { dryRun?: boolean } = {}) {
   }
 
   // 2. invitees per event -> per-email aggregation
-  const people = new Map<string, { name: string; nextUpcoming: Date | null; lastPast: Date | null; slots: BookedSlot[] }>();
+  const people = new Map<string, Booked>();
+  const onboarding = new Map<string, Booked>();
   // Interview invitees: email -> name as booked (HubSpot's integration names
   // a contact-less deal after the invitee, so the name is the only key then).
   const interviewees = new Map<string, string>();
@@ -400,7 +414,8 @@ export async function syncCalendly(opts: { dryRun?: boolean } = {}) {
         interviewees.set(email, (inv.name ?? "").trim());
         continue;
       }
-      const p = people.get(email) ?? { name: (inv.name ?? "").trim(), nextUpcoming: null, lastPast: null, slots: [] };
+      const bucket = isOnboardingEvent(ev) ? onboarding : people;
+      const p = bucket.get(email) ?? { name: (inv.name ?? "").trim(), nextUpcoming: null, lastPast: null, slots: [] };
       if (start > now) {
         if (!p.nextUpcoming || start < p.nextUpcoming) p.nextUpcoming = start;
       } else {
@@ -411,7 +426,7 @@ export async function syncCalendly(opts: { dryRun?: boolean } = {}) {
           markedNoShow: !(inv.no_show === null || inv.no_show === undefined), hosts,
         });
       }
-      people.set(email, p);
+      bucket.set(email, p);
     }
   }
 
@@ -438,6 +453,8 @@ export async function syncCalendly(opts: { dryRun?: boolean } = {}) {
   }
 
   const evidence = await loadDemoEvidence(minStart, now);
+  // The override is for previewing the moves (dry run) before they are on.
+  const autoMoves = opts.dryRun && opts.autoMoves !== undefined ? opts.autoMoves : (await loadSettings()).autoStageMoves;
   const judgements: DemoJudgement[] = [];
   const judgedDealIds = new Set<string>();
   let updated = 0, attended = 0, noShows = 0, rebooked = 0, movedBackToBooked = 0;
@@ -475,11 +492,13 @@ export async function syncCalendly(opts: { dryRun?: boolean } = {}) {
       curCompleted,
       curOutcome,
       curStage: deal.stage,
+      autoMoves,
     });
     judgements.push({
       email, name: p.name, dealId: deal.hubspot_id, dealName: deal.name, stage: deal.stage,
       slots: p.slots, nextUpcoming: p.nextUpcoming, verdict, curCompleted, curOutcome,
       moveBackToBooked: plan.dealstage === SALES_STAGES.demoScheduled,
+      moveTo: plan.dealstage ?? null,
     });
     if (opts.dryRun) continue;
 
@@ -559,8 +578,12 @@ export async function syncCalendly(opts: { dryRun?: boolean } = {}) {
       const hasFutureMeet = (evidence.futureMeetings ?? []).some((m) =>
         m.dealId === d.hubspot_id || (cid !== null && m.contactId === cid));
 
+      // Already recorded as a no-show and back in Demo Completed: a person put
+      // it there, and with automatic moves on that is final.
+      if (autoMoves && curOutcome === "no_show") continue;
+      const missedStage = autoMoves ? SALES_STAGES.demoNoShow : SALES_STAGES.demoScheduled;
       if (hasNoShowMeet || hasEmptyRoom) {
-        const upd: Record<string, string> = { dealstage: SALES_STAGES.demoScheduled, sw_demo_outcome: "no_show" };
+        const upd: Record<string, string> = { dealstage: missedStage, sw_demo_outcome: "no_show" };
         const clear = curCompleted ? ["sw_demo_completed"] : [];
         const res = await hsUpdateProperties("deals", d.hubspot_id, upd);
         const cleared = res.ok && clear.length ? await hsClearProperties("deals", d.hubspot_id, clear) : res;
@@ -568,15 +591,15 @@ export async function syncCalendly(opts: { dryRun?: boolean } = {}) {
           movedBackToBooked += 1;
           noShows += 1;
           await must(`deals demote no-show ${d.hubspot_id}`, sb.from("deals").update({
-            stage: SALES_STAGES.demoScheduled,
-            stage_label: SALES_STAGE_LABELS[SALES_STAGES.demoScheduled],
+            stage: missedStage,
+            stage_label: SALES_STAGE_LABELS[missedStage],
             properties: { ...props, ...upd, ...Object.fromEntries(clear.map((k) => [k, ""])) },
           }).eq("hubspot_id", d.hubspot_id));
         }
         continue;
       }
 
-      if (hasFutureMeet) {
+      if (hasFutureMeet && !autoMoves) {
         const upd: Record<string, string> = { dealstage: SALES_STAGES.demoScheduled };
         const clear = [
           ...(curCompleted ? ["sw_demo_completed"] : []),
@@ -611,10 +634,10 @@ export async function syncCalendly(opts: { dryRun?: boolean } = {}) {
   }
 
   // 5. interviews out of the CRM (see header).
-  const interviews = await purgeInterviews(interviewees, people, contacts, deals);
+  const interviews = await purgeInterviews(interviewees, new Map([...people, ...onboarding]), contacts, deals);
 
   return {
-    events: events.length, invitees: people.size, demoDatesUpdated: updated,
+    events: events.length, invitees: people.size, onboardingInvitees: onboarding.size, demoDatesUpdated: updated,
     markedAttended: attended, flaggedNoShow: noShows, noShowRebooked: rebooked,
     movedBackToBooked, handMovedStamped: handMoved, ...interviews,
   };

@@ -11,7 +11,7 @@ import { createHash } from "node:crypto";
 import {
   ASSOC, hsAssociations, hsCreateObject, hsRequest, hsUpdateProperties, type HsObject,
 } from "@/lib/hubspot/client";
-import { SALES_PIPELINE_ID, SALES_STAGES, SALES_STAGE_LABELS } from "@/lib/hubspot/stages";
+import { ALEX_STAGES, SALES_PIPELINE_ID, SALES_STAGES, SALES_STAGE_LABELS } from "@/lib/hubspot/stages";
 import { env } from "@/lib/env";
 import {
   dailyAccountSpend, dailyAdInsights, imageUrlsByHash, listAds, listForms, listLeads, pageAccessToken,
@@ -24,9 +24,6 @@ import { must, supabaseService } from "@/lib/supabase/server";
 /** Ahmad "Alex" Qoqazeh - every new Meta lead is his (owner, 2026-10-13). */
 const ALEX_OWNER_ID = "36480771";
 const CHRIS_OWNER_ID = "36148171";
-/** Stages whose deals belong to Alex (mirror of ALEX_STAGES in config.py);
- * from Demo Scheduled onward the deal is Chris's and is never reassigned. */
-const ALEX_STAGES = new Set<string>([SALES_STAGES.unqualified, SALES_STAGES.mql, SALES_STAGES.attemptingContact, SALES_STAGES.connected]);
 
 /** Where a NEW Meta deal lands (owner, 2026-10-16): MQL when FlyTech has the
  * person on its sheet - form tab (qualified) or booking tab (booked a demo) -
