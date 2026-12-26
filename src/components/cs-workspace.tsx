@@ -23,6 +23,7 @@ import {
   type BadgeTone,
 } from "@/components/ui";
 import { useRegisterChatContext } from "@/components/chat-context";
+import { CS_STAGE_LABELS, CS_STAGE_ORDER } from "@/lib/hubspot/stages";
 import type {
   CsAccount,
   CsHealthBucket,
@@ -32,7 +33,7 @@ import type {
 
 type KpiFilter = "total" | "healthy" | "attention" | "risk" | "paused" | "churned" | "expansion";
 type ViewMode = "table" | "map" | "cards";
-type SortCol = "firm" | "owner" | "health" | "onboarding" | "usage" | "adoption" | "wallet" | "last" | "next";
+type SortCol = "firm" | "owner" | "stage" | "health" | "onboarding" | "usage" | "adoption" | "wallet" | "last" | "next";
 type ColKey = SortCol;
 
 const CsMapView = dynamic(() => import("@/components/cs-map-view"), {
@@ -54,6 +55,7 @@ const PERIOD_OPTIONS: { id: CsPeriodId; label: string }[] = [
 const ALL_COLS: { key: ColKey; label: string; numeric?: boolean; tip?: string }[] = [
   { key: "firm", label: "Firm" },
   { key: "owner", label: "Owner" },
+  { key: "stage", label: "Stage", tip: "Where the firm sits in the Customer Success pipeline in HubSpot." },
   { key: "health", label: "Health", tip: "Composite 0–100 score. Insufficient means required inputs are missing and are never scored as zero." },
   { key: "onboarding", label: "Onboarding", numeric: true, tip: "Share of onboarding milestones completed (signup, billing/plan, 1st case, 2nd case, activated)." },
   { key: "usage", label: "Usage", numeric: true, tip: "Cases submitted this billing cycle (against plan allowance) and in the selected date range." },
@@ -73,6 +75,8 @@ const HEALTH_META: Record<CsHealthBucket, { label: string; tone: BadgeTone }> = 
 };
 
 const SNOOZE_KEY = "sw_cs_snoozed_v1";
+const NO_STAGE = "none";
+const csStageRank = (a: CsAccount) => (a.csStage ? CS_STAGE_ORDER.indexOf(a.csStage) : CS_STAGE_ORDER.length);
 
 function fmtShortDate(iso: string | null): string {
   if (!iso) return "—";
@@ -186,6 +190,7 @@ export function CsWorkspace({ data }: { data: CsPortfolioData }) {
   const [plan, setPlan] = useState("");
   const [cms, setCms] = useState("");
   const [onboard, setOnboard] = useState("");
+  const [stage, setStage] = useState("");
   const [renewDays, setRenewDays] = useState("");
   const [expandOnly, setExpandOnly] = useState(false);
 
@@ -273,6 +278,16 @@ export function CsWorkspace({ data }: { data: CsPortfolioData }) {
     });
   }, [data.accounts, owner, territory, segment, plan, cms, onboard, renewDays, expandOnly, query]);
 
+  // Pipeline counts over the base book, so they add up to Total accounts.
+  const stageCounts = useMemo(() => {
+    const n = new Map<string, number>();
+    for (const a of kpiBook) n.set(a.csStage ?? NO_STAGE, (n.get(a.csStage ?? NO_STAGE) ?? 0) + 1);
+    return [
+      ...CS_STAGE_ORDER.map((id) => ({ id, label: CS_STAGE_LABELS[id], count: n.get(id) ?? 0 })),
+      ...(n.get(NO_STAGE) ? [{ id: NO_STAGE, label: "No CS deal", count: n.get(NO_STAGE)! }] : []),
+    ];
+  }, [kpiBook]);
+
   // 7 KPI counts over the base book
   const kpiCounts = useMemo(() => {
     let healthy = 0, attention = 0, unscored = 0, risk = 0, paused = 0, churned = 0, expansion = 0;
@@ -311,13 +326,14 @@ export function CsWorkspace({ data }: { data: CsPortfolioData }) {
 
   // Table rows (base book + KPI tile filter + sort)
   const rows = useMemo(() => {
-    const filtered = kpiBook.filter((a) => matchKpi(a, kpi));
+    const filtered = kpiBook.filter((a) => matchKpi(a, kpi) && (!stage || (a.csStage ?? NO_STAGE) === stage));
     if (!sortCol) return filtered;
     const dir = sortDir === "asc" ? 1 : -1;
     const sorted = [...filtered].sort((a, b) => {
       switch (sortCol) {
         case "firm": return a.firm.localeCompare(b.firm) * dir;
         case "owner": return a.ownerName.localeCompare(b.ownerName) * dir;
+        case "stage": return (csStageRank(a) - csStageRank(b)) * dir;
         case "health": return (healthSortRank(a) - healthSortRank(b)) * dir;
         case "onboarding": return (a.onboardingPct - b.onboardingPct) * dir;
         case "usage": {
@@ -346,7 +362,7 @@ export function CsWorkspace({ data }: { data: CsPortfolioData }) {
       }
     });
     return sorted;
-  }, [kpiBook, kpi, sortCol, sortDir, period]);
+  }, [kpiBook, kpi, stage, sortCol, sortDir, period]);
 
   const totalPages = Math.max(1, Math.ceil(rows.length / pageSize));
   const safePage = Math.min(page, totalPages - 1);
@@ -435,7 +451,7 @@ export function CsWorkspace({ data }: { data: CsPortfolioData }) {
       setSortDir((d) => (d === "asc" ? "desc" : "asc"));
     } else {
       setSortCol(col);
-      setSortDir(col === "firm" || col === "owner" || col === "next" || col === "last" ? "asc" : "desc");
+      setSortDir(col === "firm" || col === "owner" || col === "stage" || col === "next" || col === "last" ? "asc" : "desc");
     }
   };
 
@@ -445,6 +461,7 @@ export function CsWorkspace({ data }: { data: CsPortfolioData }) {
     setPlan("");
     setCms("");
     setOnboard("");
+    setStage("");
     setRenewDays("");
     setExpandOnly(false);
     setKpi("total");
@@ -698,6 +715,36 @@ export function CsWorkspace({ data }: { data: CsPortfolioData }) {
         })}
       </div>
 
+      {/* Customer Success pipeline, in HubSpot's board order */}
+      <Card>
+        <div className="flex items-center justify-between px-4 pt-2.5 text-sm font-semibold text-zinc-950 dark:text-white">
+          Customer Success pipeline
+          {stage ? (
+            <button type="button" onClick={() => { setStage(""); setPage(0); }} className="text-xs font-medium text-blue-600 hover:underline dark:text-blue-400">
+              Show all stages
+            </button>
+          ) : null}
+        </div>
+        <div className="flex flex-wrap gap-1.5 px-4 pb-3 pt-2">
+          {stageCounts.map((s) => (
+            <button
+              key={s.id}
+              type="button"
+              aria-pressed={stage === s.id}
+              onClick={() => { setStage(stage === s.id ? "" : s.id); setPage(0); }}
+              className={clsx(
+                "rounded-lg border px-2.5 py-1 text-xs transition",
+                stage === s.id
+                  ? "border-blue-400 bg-blue-50/70 text-blue-700 dark:border-blue-500 dark:bg-blue-950/35 dark:text-blue-300"
+                  : "border-zinc-200 text-zinc-600 hover:border-zinc-300 dark:border-zinc-800 dark:text-zinc-400 dark:hover:border-zinc-700",
+              )}
+            >
+              {s.label} <span className="ml-1 font-semibold tabular-nums text-zinc-950 dark:text-white">{s.count}</span>
+            </button>
+          ))}
+        </div>
+      </Card>
+
       {/* Collapsible Today's priorities */}
       <Card>
         <button
@@ -917,6 +964,7 @@ export function CsWorkspace({ data }: { data: CsPortfolioData }) {
                       </Link>
                     ),
                     owner: <span className="text-xs text-zinc-600 dark:text-zinc-400">{a.ownerFirst}</span>,
+                    stage: <span className="whitespace-nowrap text-xs text-zinc-700 dark:text-zinc-300">{a.csStage ? CS_STAGE_LABELS[a.csStage] ?? a.csStage : "—"}</span>,
                     health: (
                       <span className="inline-flex items-center gap-1.5 whitespace-nowrap" title={healthTooltip(a)}>
                         <Badge tone={hm.tone}>{hm.label}</Badge>

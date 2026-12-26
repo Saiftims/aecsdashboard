@@ -34,7 +34,7 @@ export default async function FirmPage({
   if (!company) notFound();
 
   const [{ data: deals }, { data: contacts }, { data: activities },
-         { data: mapping }, { data: owners }] = await Promise.all([
+         { data: mapping }, { data: owners }, { data: csDeals }] = await Promise.all([
     sb.from("deals").select("*").eq("company_hubspot_id", id)
       .order("hs_created_at", { ascending: false }),
     sb.from("contacts").select("*").eq("company_hubspot_id", id),
@@ -42,6 +42,8 @@ export default async function FirmPage({
       .order("occurred_at", { ascending: false }).limit(50),
     sb.from("firm_mapping").select("*").eq("hubspot_company_id", id).maybeSingle(),
     sb.from("app_users").select("hubspot_owner_id, full_name, email"),
+    sb.from("cs_deals").select("hubspot_id, name, stage, stage_label, owner_id, hs_created_at")
+      .eq("company_hubspot_id", id).order("hs_created_at", { ascending: false }),
   ]);
 
   // Cases now link directly to the company (case ingestion sets company_hubspot_id).
@@ -128,11 +130,12 @@ export default async function FirmPage({
               </Badge>
             ) : null}
             {segment ? <Badge tone="violet">{segment.replace("_", " ")}</Badge> : null}
-            {activationDeal?.activation_stage ? (
+            {csDeals?.[0] ? <Badge tone="blue">CS: {csDeals[0].stage_label}</Badge> : activationDeal?.activation_stage ? (
               <Badge tone="blue">
                 {ACTIVATION_STAGE_LABELS[activationDeal.activation_stage as ActivationStage]}
               </Badge>
-            ) : salesDeal ? <Badge>{salesDeal.stage_label}</Badge> : null}
+            ) : null}
+            {salesDeal ? <Badge>Sales: {salesDeal.stage_label}</Badge> : null}
             {activationDeal?.activation_stage === "handoff_pending" ? (
               <AcceptHandoffButton dealId={activationDeal.hubspot_id} />
             ) : null}
@@ -179,15 +182,17 @@ export default async function FirmPage({
           <Card>
             <CardHeader title="Deal history" />
             <Table
-              headers={["Deal", "Stage", "Activation", "Owner", "Created"]}
-              rows={(deals ?? []).map((d) => [
+              headers={["Deal", "Pipeline", "Stage", "Owner", "Created"]}
+              rows={[
+                ...(csDeals ?? []).map((d) => ({ ...d, pipelineName: "Customer Success" })),
+                ...(deals ?? []).map((d) => ({ ...d, pipelineName: "Sales" })),
+              ].map((d) => [
                 <a key="a" href={hubspotDealUrl(settings.hubspotPortalId, d.hubspot_id)}
                    target="_blank" rel="noreferrer" className="hover:underline">
                   {d.name}
                 </a>,
+                d.pipelineName,
                 d.stage_label ?? "-",
-                d.activation_stage
-                  ? ACTIVATION_STAGE_LABELS[d.activation_stage as ActivationStage] : "-",
                 ownerOptions.find((o) => o.id === d.owner_id)?.label ?? d.owner_id ?? "-",
                 d.hs_created_at ? new Date(d.hs_created_at).toLocaleDateString() : "-",
               ])}

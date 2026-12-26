@@ -411,6 +411,12 @@ function inactiveFirms(ctx: Ctx, days: number): DrillRow[] {
     }));
 }
 
+/** Any sales pipeline stage by HubSpot id, e.g. metric=stage_6718840010. */
+function pipelineStageMetric(stageId: string) {
+  const label = SALES_STAGE_LABELS[stageId];
+  return label ? { label, rows: stageMetric(stageId) } : undefined;
+}
+
 /** Activation-stage drills, e.g. metric=activation_at_risk. */
 function activationMetric(stage: string) {
   return {
@@ -732,6 +738,7 @@ export async function drill(metric: string, ownerId?: string | null): Promise<Dr
 
   const def = metric.startsWith("activation_")
     ? activationMetric(metric.slice("activation_".length))
+    : metric.startsWith("stage_") ? pipelineStageMetric(metric.slice("stage_".length))
     : METRICS[metric];
   if (!def) return null;
 

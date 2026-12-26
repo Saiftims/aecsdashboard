@@ -16,6 +16,7 @@ import {
   computeAccountHealth, type AccountHealthStatus, type FirmSegment, type SegmentRule,
 } from "@/lib/health";
 import { hsCreateObject, hsUpdateProperties, ASSOC } from "@/lib/hubspot/client";
+import { guardStageMove } from "@/lib/hubspot/stage-history";
 import { pushCaseNotes } from "@/lib/sync/case-notes";
 import { loadPaidFirms } from "@/lib/paid-firms";
 import { OPEN_SALES_STAGES, SALES_PIPELINE_ID, SALES_STAGES } from "@/lib/hubspot/stages";
@@ -1136,7 +1137,11 @@ export async function computeRollups() {
                        new Date(d.hs_created_at as string).getTime() <= firstCaseMs + DAY)
         .sort((a, b) => String(a.hs_created_at ?? "").localeCompare(String(b.hs_created_at ?? "")));
       const d = eligible[0];
-      if (d) {
+      // The later of the payment and the first case is what closes it; a stage
+      // a person has set since then stays.
+      const paidSince = paid.get(company.hubspot_id)?.since ?? null;
+      const wonAt = paidSince && Date.parse(paidSince) > firstCaseMs ? paidSince : usage.firstCaseAt;
+      if (d && await guardStageMove(d.hubspot_id as string, { expected: d.stage as string, factAt: wonAt }) === "ok") {
         const dealId = d.hubspot_id as string;
         const closeIso = usage.firstCaseAt;
         const wb = await hsUpdateProperties("deals", dealId, {

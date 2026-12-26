@@ -1,6 +1,6 @@
 import { redirect } from "next/navigation";
 import { ActionQueue } from "@/components/action-queue";
-import { Card, CardHeader, PageHeader, Section, Stat, StatGrid, Table, TargetCard } from "@/components/ui";
+import { Card, CardHeader, PageHeader, Section, Stat, StatGrid, Table, TargetCard, TextLink } from "@/components/ui";
 import { aeDashboard } from "@/lib/queries";
 import { currentAppUser } from "@/lib/supabase/server";
 
@@ -104,10 +104,12 @@ export default async function AePage() {
           <ActionQueue title="Today's priorities" items={queue} />
         </div>
         <Card>
-          <CardHeader title="Open deals by stage" />
+          <CardHeader title="Sales pipeline" />
           <Table
             headers={["Stage", "Deals"]}
-            rows={Object.entries(stageCounts).map(([k, v]) => [k, String(v)])}
+            rows={stageCounts.map((s) => [
+              <TextLink key={s.id} href={`/drill/stage_${s.id}`}>{s.label}</TextLink>, String(s.count),
+            ])}
           />
         </Card>
       </div>

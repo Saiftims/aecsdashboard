@@ -6,7 +6,8 @@ import {
   OTHER_CHANNELS, bucketOf, isSms, placedByHubSpot, type OtherChannel,
 } from "@/lib/activity-channels";
 import {
-  FUNNEL, OPEN_SALES_STAGES, SALES_STAGES, hubspotDealUrl, stageRank, type ActivationStage,
+  FUNNEL, OPEN_SALES_STAGES, RETIRING_STAGES, SALES_STAGES, SALES_STAGE_LABELS, SALES_STAGE_ORDER,
+  hubspotDealUrl, stageRank, type ActivationStage,
 } from "@/lib/hubspot/stages";
 import {
   activityTodayFor, buildRoleActivity, callsTodayFor, fetchRepSources,
@@ -806,7 +807,7 @@ export async function aeDashboard(ownerId?: string | null) {
       dealsNoFutureTask: noFutureTask.length,
       stalledDeals: stalled.length,
     },
-    stageCounts: countByStage(openDeals),
+    stageCounts: countByStage(salesDeals),
     queue,
   };
 }
@@ -2159,13 +2160,14 @@ export async function billingRetentionReport(): Promise<BillingRetentionReport> 
   };
 }
 
+/** Every sales stage in HubSpot's board order, empty ones included. A stage
+ * being retired shows only while it still holds deals. */
 function countByStage(deals: DealRow[]) {
-  const out: Record<string, number> = {};
-  for (const d of deals) {
-    const k = d.stage_label ?? d.stage ?? "?";
-    out[k] = (out[k] ?? 0) + 1;
-  }
-  return out;
+  const n = new Map<string, number>();
+  for (const d of deals) n.set(d.stage ?? "", (n.get(d.stage ?? "") ?? 0) + 1);
+  return SALES_STAGE_ORDER
+    .map((id) => ({ id, label: SALES_STAGE_LABELS[id], count: n.get(id) ?? 0 }))
+    .filter((s) => s.count > 0 || !RETIRING_STAGES.has(s.id));
 }
 
 // ---------------------------------------------------------------------------

@@ -12,6 +12,7 @@ import {
   ASSOC, hsAssociations, hsCreateObject, hsRequest, hsUpdateProperties, type HsObject,
 } from "@/lib/hubspot/client";
 import { ALEX_STAGES, SALES_PIPELINE_ID, SALES_STAGES, SALES_STAGE_LABELS } from "@/lib/hubspot/stages";
+import { guardStageMove } from "@/lib/hubspot/stage-history";
 import { env } from "@/lib/env";
 import {
   dailyAccountSpend, dailyAdInsights, imageUrlsByHash, listAds, listForms, listLeads, pageAccessToken,
@@ -416,7 +417,13 @@ async function promoteQualified(
   for (const c of candidates) {
     const deal = deals.get(c.hubspot_deal_id as string);
     let note = `qualified (${c.via}) ${now.slice(0, 16)}`;
-    if (deal && deal.properties.dealstage === SALES_STAGES.unqualified) {
+    const inUnqualified = deal?.properties.dealstage === SALES_STAGES.unqualified;
+    const guard = deal && inUnqualified
+      ? await guardStageMove(deal.id, { expected: SALES_STAGES.unqualified, factAt: null }) : "ok";
+    if (guard === "unreadable" || guard === "stale") continue; // next minute retries
+    if (deal && inUnqualified && guard === "hand") {
+      note += " - a person put the deal in Unqualified Lead, left";
+    } else if (deal && inUnqualified) {
       await hsUpdateProperties("deals", deal.id, { dealstage: SALES_STAGES.mql });
       const ok = await announceOnSlack({
         dealId: deal.id, dealName: deal.properties.dealname ?? "", name: c.full_name ?? "", email: c.email ?? "",

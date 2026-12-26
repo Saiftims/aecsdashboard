@@ -40,6 +40,11 @@ export interface StageMove {
   from: string | null;
   to: string;
   why: string;
+  /** When the fact happened. A stage a person set after it is left alone; null
+   * = not known, so any stage a person set is (see `stage-guard.ts`). */
+  factAt: string | null;
+  /** Date the fact by this deal property's last change instead. */
+  factProperty?: string;
   closeDate?: string;
 }
 
@@ -89,9 +94,14 @@ function onboardingDeal(sales: MoveSalesDeal[]): MoveSalesDeal | null {
 export function planOnboarding(d: MoveSalesDeal, today: string): StageMove[] {
   const stage = d.stage ?? "", date = day(d.onboardingDate);
   if (!date) return [];
+  // Only the DAY of the appointment is known. From Onboarding Scheduled the
+  // result is news to the end of that day (reps book and hold it on one day);
+  // a rep who already recorded a no-show that day is not contradicted.
+  const factAt = `${date}T${stage === S.onboardingScheduled ? "23:59:59" : "00:00:00"}Z`;
   const mv = (fact: string, to: string, why: string): StageMove[] => [{
     key: `deal:${d.id}:${fact}:${date}`, subject: d.id, pipeline: "sales", dealId: d.id,
-    companyId: d.companyId, name: d.name, from: d.stage, to, why,
+    companyId: d.companyId, name: d.name, from: d.stage, to, why, factAt,
+    ...(fact === "onboarding_booked" ? { factProperty: "sw_onboarding_date" } : {}),
   }];
   if (d.onboardingOutcome === "attended") {
     return stage === S.onboardingScheduled || stage === S.onboardingNoShow
@@ -122,7 +132,7 @@ export function planFirm(f: MoveFirm, now: Date): StageMove[] {
       wonDealId = d.id;
       out.push({
         key: `deal:${d.id}:paid`, subject: d.id, pipeline: "sales", dealId: d.id, companyId: f.id,
-        name: d.name, from: d.stage, to: S.closedWon, why: f.paid.why,
+        name: d.name, from: d.stage, to: S.closedWon, why: f.paid.why, factAt: f.paid.since,
         closeDate: f.paid.since ?? now.toISOString(),
       });
     }
@@ -130,9 +140,9 @@ export function planFirm(f: MoveFirm, now: Date): StageMove[] {
   for (const d of f.sales) if (d.id !== wonDealId) out.push(...planOnboarding(d, today));
 
   // ---- Customer Success ----
-  const cs = (fact: string, to: string, why: string): StageMove => ({
+  const cs = (fact: string, to: string, why: string, factAt: string | null = null): StageMove => ({
     key: `firm:${f.id}:${fact}`, subject: f.id, pipeline: "cs", dealId: f.cs?.id ?? null,
-    companyId: f.id, name: f.name, from: f.cs?.stage ?? null, to, why,
+    companyId: f.id, name: f.name, from: f.cs?.stage ?? null, to, why, factAt,
   });
   if (!f.cs) {
     const start = csStartStage(f, now);
@@ -142,7 +152,7 @@ export function planFirm(f: MoveFirm, now: Date): StageMove[] {
   const stage = f.cs.stage ?? "";
   if (CS_CLOSED.has(stage)) return out;
   if (f.cancelledAt && !f.paid?.livePlan) {
-    out.push(cs(`cs_cancelled:${day(f.cancelledAt)}`, CS.cancelledOrPaused, `plan cancelled ${day(f.cancelledAt)}`));
+    out.push(cs(`cs_cancelled:${day(f.cancelledAt)}`, CS.cancelledOrPaused, `plan cancelled ${day(f.cancelledAt)}`, f.cancelledAt));
     return out;
   }
   if (f.pausedSubId) {
@@ -150,15 +160,15 @@ export function planFirm(f: MoveFirm, now: Date): StageMove[] {
     return out;
   }
   if (f.firstCaseAt) {
-    if (CS_BEFORE_CASE.has(stage)) out.push(cs("cs_first_case", CS.firstCaseSubmitted, `first case ${day(f.firstCaseAt)}`));
+    if (CS_BEFORE_CASE.has(stage)) out.push(cs("cs_first_case", CS.firstCaseSubmitted, `first case ${day(f.firstCaseAt)}`, f.firstCaseAt));
     return out;
   }
   const d = onboardingDeal(f.sales), date = day(d?.onboardingDate ?? null);
   if (!d || !date) return out;
   if (d.onboardingOutcome === "no_show") {
-    if (CS_APPOINTMENT.has(stage)) out.push(cs(`cs_onboarding_no_show:${date}`, CS.onboardingNoShow, `missed onboarding ${date}`));
+    if (CS_APPOINTMENT.has(stage)) out.push(cs(`cs_onboarding_no_show:${date}`, CS.onboardingNoShow, `missed onboarding ${date}`, `${date}T23:59:59Z`));
   } else if (d.onboardingOutcome === "attended") {
-    if (CS_APPOINTMENT.has(stage) || stage === CS.onboardingNoShow) out.push(cs(`cs_onboarding_attended:${date}`, CS.firstCasePending, `onboarding held ${date}`));
+    if (CS_APPOINTMENT.has(stage) || stage === CS.onboardingNoShow) out.push(cs(`cs_onboarding_attended:${date}`, CS.firstCasePending, `onboarding held ${date}`, `${date}T${stage === CS.onboardingNoShow ? "00:00:00" : "23:59:59"}Z`));
   } else if (date >= today && stage === CS.onboardingNoShow) {
     out.push(cs(`cs_onboarding_booked:${date}`, CS.attorneyOnboardingScheduled, `onboarding re-booked for ${date}`));
   }

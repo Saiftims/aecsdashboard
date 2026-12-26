@@ -7,6 +7,7 @@
  * (owner's approval first). Existing deals are otherwise moved by the one-off migration.
  */
 import { hsCreateObject, hsUpdateProperties, ASSOC } from "@/lib/hubspot/client";
+import { guardStageMove } from "@/lib/hubspot/stage-history";
 import { CS_PIPELINE_ID, CS_STAGE_LABELS, SALES_STAGE_LABELS, SALES_STAGES } from "@/lib/hubspot/stages";
 import { LIVE_PLAN_STATUSES, loadPaidFirms } from "@/lib/paid-firms";
 import { loadSettings } from "@/lib/settings";
@@ -112,9 +113,20 @@ export async function syncStageMoves(opts: { dryRun?: boolean; baseline?: boolea
   if (!opts.csBackfill && due.length > MAX_PER_RUN) throw new Error(`${due.length} automatic stage moves due at once (limit ${MAX_PER_RUN}) - nothing moved, check the dry run`);
 
   const companyBy = new Map(companies.map((c) => [c.hubspot_id, c]));
-  const stats = { due: due.length, moved: 0, created: 0, failed: 0 };
+  const stats = { due: due.length, moved: 0, created: 0, leftByHand: 0, notNow: 0, failed: 0 };
   const errors: string[] = [];
   for (const m of due) {
+    if (m.dealId) {
+      const guard = await guardStageMove(m.dealId, { expected: m.from, factAt: m.factAt, factProperty: m.factProperty });
+      if (guard === "hand") {
+        // Final: the key is recorded so this fact never comes back for it.
+        stats.leftByHand += 1;
+        await must("stage_moves left by hand", sb.from("stage_moves").upsert(
+          { ...row(m, false), why: `${m.why} - not moved, a person set this stage` }, { onConflict: "key", ignoreDuplicates: true }));
+        continue;
+      }
+      if (guard !== "ok") { stats.notNow += 1; continue; }
+    }
     // Claim the key first: two overlapping runs must not open two CS deals.
     if (opts.csBackfill && done.get(m.key) === true) {
       const { data } = await must("stage_moves claim", sb.from("stage_moves").update({ ...row(m, false) }).eq("key", m.key).eq("baseline", true).select("key"));

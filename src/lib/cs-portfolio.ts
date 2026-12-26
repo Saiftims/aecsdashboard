@@ -114,6 +114,8 @@ export interface CsAccount {
   openTask: { id: string; title: string; dueAt: string | null; overdue: boolean } | null;
   nextAction: string;
   nextActionDue: string | null;
+  /** Stage of the firm's Customer Success deal in HubSpot; null = no CS deal. */
+  csStage: string | null;
   onboardingPct: number;
   onboardingMilestones: CsOnboardingMilestone[];
   healthScore: number | null;
@@ -796,7 +798,7 @@ export async function csPortfolio(now = new Date()): Promise<CsPortfolioData> {
   const since180dIso = new Date(nowMs - 365 * 86_400_000).toISOString();
 
   type GeoCacheEntry = { lat: number; lng: number; precision?: "street" | "zip" | "city" | "state" };
-  const [companies, cases, subs, contacts, deals, owners, readaiRows, tasksRes, touchesRes, geoRes] = await Promise.all([
+  const [companies, cases, subs, contacts, deals, csDeals, owners, readaiRows, tasksRes, touchesRes, geoRes] = await Promise.all([
     selectAll<CoRow>(
       "companies",
       "hubspot_id, name, domain, firm_segment, monthly_case_target, cases_lifetime, cases_this_month, cases_30d, cases_prev_30d, first_case_at, last_case_at, signed_up_at, subscribed_at, billing_type, subscription_monthly_amount, account_health, open_issue_count, next_cs_action, next_cs_action_due_date, properties",
@@ -810,6 +812,8 @@ export async function csPortfolio(now = new Date()): Promise<CsPortfolioData> {
     selectAll<SubRow>("stripe_subscriptions", "*", "subscription_id"),
     selectAll<ContactRow>("contacts", "hubspot_id, email, first_name, last_name, company_hubspot_id", "hubspot_id"),
     selectAll<DealRow>("deals", "hubspot_id, stage, activation_stage, company_hubspot_id, properties", "hubspot_id"),
+    selectAll<{ hubspot_id: string; stage: string | null; company_hubspot_id: string | null; hs_created_at: string | null }>(
+      "cs_deals", "hubspot_id, stage, company_hubspot_id, hs_created_at", "hubspot_id"),
     selectAll<OwnerRow>("crm_owners", "owner_id, first_name, last_name, email", "owner_id"),
     selectAll<ReadAiRow>(
       "readai_meetings",
@@ -853,6 +857,12 @@ export async function csPortfolio(now = new Date()): Promise<CsPortfolioData> {
     if (!s.company_hubspot_id) continue;
     if (s.is_internal && !REAL.stripeCustomers.has(s.customer_id ?? "")) continue;
     subsByCo.set(s.company_hubspot_id, [...(subsByCo.get(s.company_hubspot_id) ?? []), s]);
+  }
+
+  // Newest Customer Success deal per company
+  const csStageByCo = new Map<string, string | null>();
+  for (const d of [...csDeals].sort((a, b) => String(a.hs_created_at ?? "").localeCompare(String(b.hs_created_at ?? "")))) {
+    if (d.company_hubspot_id) csStageByCo.set(d.company_hubspot_id, d.stage);
   }
 
   // Cases by company
@@ -966,6 +976,8 @@ export async function csPortfolio(now = new Date()): Promise<CsPortfolioData> {
   const customerIds = new Set<string>();
   for (const cid of casesByCo.keys()) customerIds.add(cid);
   for (const c of companies) if (c.signed_up_at) customerIds.add(c.hubspot_id);
+  // Onboarding booked is enough to be in the CS book (owner, 2026-12-26).
+  for (const cid of csStageByCo.keys()) customerIds.add(cid);
   for (const d of deals) {
     if ((d.stage === SALES_STAGES.closedWon || d.activation_stage) && d.company_hubspot_id) {
       customerIds.add(d.company_hubspot_id);
@@ -1305,6 +1317,7 @@ export async function csPortfolio(now = new Date()): Promise<CsPortfolioData> {
       openTask,
       nextAction: pri.action,
       nextActionDue: pri.due,
+      csStage: csStageByCo.get(c.hubspot_id) ?? null,
       onboardingPct: onboarding.pct,
       onboardingMilestones: onboarding.milestones,
       healthScore: health.score,

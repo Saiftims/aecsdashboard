@@ -10,6 +10,7 @@
  *   - Live web research on any prospect firm, attorney, or topic
  *
  * Strictly READ-ONLY: zero CRM/DB writes or deletes can ever be triggered. */
+import { CS_STAGE_LABELS } from "@/lib/hubspot/stages";
 import { env } from "@/lib/env";
 import { hsAssociationsBatch, hsRequest, type HsObject } from "@/lib/hubspot/client";
 import { normEmail, normPhone } from "@/lib/reconcile-contacts";
@@ -1442,6 +1443,7 @@ async function execGetCsPortfolio(input: {
       cancel_pending: a.cancelPending,
       renewal_date: a.renewalDate?.slice(0, 10) ?? null,
       renewal_days: a.renewalDays,
+      cs_stage: a.csStage ? CS_STAGE_LABELS[a.csStage] ?? a.csStage : null,
       health_bucket: a.healthBucket,
       health_score: a.healthScore,
       onboarding_pct: a.onboardingPct,

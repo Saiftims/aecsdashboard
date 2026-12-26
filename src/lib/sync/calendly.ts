@@ -47,6 +47,7 @@ import {
   type Verdict,
 } from "@/lib/demo-outcome";
 import { hsClearProperties, hsDelete, hsUpdateProperties } from "@/lib/hubspot/client";
+import { guardStageMove } from "@/lib/hubspot/stage-history";
 import { OPEN_SALES_STAGES, SALES_STAGE_LABELS, SALES_STAGES } from "@/lib/hubspot/stages";
 import { loadSettings } from "@/lib/settings";
 import { must, selectAll, supabaseService } from "@/lib/supabase/server";
@@ -130,12 +131,14 @@ export interface BookedSlot {
   hosts: string[];
 }
 
-interface Booked { name: string; nextUpcoming: Date | null; lastPast: Date | null; slots: BookedSlot[] }
+/** `bookedAt`: when the upcoming slot was booked. */
+interface Booked { name: string; nextUpcoming: Date | null; bookedAt: Date | null; lastPast: Date | null; slots: BookedSlot[] }
 
 interface CalendlyEvent {
   uri: string;
   start_time: string;
   end_time?: string;
+  created_at?: string;
   status: string;
   event_type?: string;
   name?: string;
@@ -415,9 +418,12 @@ export async function syncCalendly(opts: { dryRun?: boolean; autoMoves?: boolean
         continue;
       }
       const bucket = isOnboardingEvent(ev) ? onboarding : people;
-      const p = bucket.get(email) ?? { name: (inv.name ?? "").trim(), nextUpcoming: null, lastPast: null, slots: [] };
+      const p = bucket.get(email) ?? { name: (inv.name ?? "").trim(), nextUpcoming: null, bookedAt: null, lastPast: null, slots: [] };
       if (start > now) {
-        if (!p.nextUpcoming || start < p.nextUpcoming) p.nextUpcoming = start;
+        if (!p.nextUpcoming || start < p.nextUpcoming) {
+          p.nextUpcoming = start;
+          p.bookedAt = ev.created_at ? new Date(ev.created_at) : null;
+        }
       } else {
         // The slot has passed. That dates the demo; it does not prove one ran.
         if (!p.lastPast || start > p.lastPast) p.lastPast = start;
@@ -457,7 +463,7 @@ export async function syncCalendly(opts: { dryRun?: boolean; autoMoves?: boolean
   const autoMoves = opts.dryRun && opts.autoMoves !== undefined ? opts.autoMoves : (await loadSettings()).autoStageMoves;
   const judgements: DemoJudgement[] = [];
   const judgedDealIds = new Set<string>();
-  let updated = 0, attended = 0, noShows = 0, rebooked = 0, movedBackToBooked = 0;
+  let updated = 0, attended = 0, noShows = 0, rebooked = 0, movedBackToBooked = 0, leftByHand = 0;
 
   for (const [email, p] of people) {
     const demoDt = p.nextUpcoming ?? p.lastPast;
@@ -486,7 +492,7 @@ export async function syncCalendly(opts: { dryRun?: boolean; autoMoves?: boolean
       hasUpcoming,
       markedAttended: curOutcome === "attended",
     });
-    const plan = planOutcomeWrite({
+    let plan = planOutcomeWrite({
       verdict: verdict.outcome,
       hasUpcoming,
       curCompleted,
@@ -501,6 +507,20 @@ export async function syncCalendly(opts: { dryRun?: boolean; autoMoves?: boolean
       moveTo: plan.dealstage ?? null,
     });
     if (opts.dryRun) continue;
+
+    if (plan.dealstage) {
+      // A person's stage is never overruled by a demo older than it, and a
+      // deal a person put in Demo Completed is never pulled back at all.
+      const leavingCompleted = deal.stage === SALES_STAGES.demoCompleted;
+      const guard = await guardStageMove(deal.hubspot_id, {
+        expected: deal.stage,
+        factAt: leavingCompleted ? null : plan.sw_demo_outcome === "" ? p.bookedAt : p.lastPast,
+      });
+      if (guard === "hand") leftByHand += 1;
+      // Left by hand: the result is still recorded, only the move is dropped.
+      // Anything else is retried whole on the next run.
+      if (guard !== "ok") plan = guard === "hand" && !leavingCompleted ? { ...plan, dealstage: undefined } : {};
+    }
 
     const upd: Record<string, string> = {};
     if (curDate !== desired) upd.sw_demo_date = desired;
@@ -619,6 +639,12 @@ export async function syncCalendly(opts: { dryRun?: boolean; autoMoves?: boolean
       // it there, and with automatic moves on that is final.
       if (autoMoves && curOutcome === "no_show") continue;
       const missedStage = autoMoves ? SALES_STAGES.demoNoShow : SALES_STAGES.demoScheduled;
+      if (hasNoShowMeet || hasEmptyRoom || (hasFutureMeet && !autoMoves)) {
+        // Only a deal the automation itself put here is pulled back.
+        const guard = await guardStageMove(d.hubspot_id, { expected: d.stage, factAt: null });
+        if (guard === "hand") leftByHand += 1;
+        if (guard !== "ok") continue;
+      }
       if (hasNoShowMeet || hasEmptyRoom) {
         const upd: Record<string, string> = { dealstage: missedStage, sw_demo_outcome: "no_show" };
         const clear = curCompleted ? ["sw_demo_completed"] : [];
@@ -676,7 +702,7 @@ export async function syncCalendly(opts: { dryRun?: boolean; autoMoves?: boolean
   return {
     events: events.length, invitees: people.size, onboardingInvitees: onboarding.size, onboardingUpdated, demoDatesUpdated: updated,
     markedAttended: attended, flaggedNoShow: noShows, noShowRebooked: rebooked,
-    movedBackToBooked, handMovedStamped: handMoved, ...interviews,
+    movedBackToBooked, leftWhereAPersonPutIt: leftByHand, handMovedStamped: handMoved, ...interviews,
   };
 }
 
