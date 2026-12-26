@@ -30,7 +30,7 @@ import {
   ASSOC, hsAssociate, hsAssociations, hsCreateObject, hsEnsureProperties, hsFindContactByEmail, hsRequest,
   hsUpdateProperties, type HsObject, type HsPropertySpec,
 } from "@/lib/hubspot/client";
-import { SALES_STAGES } from "@/lib/hubspot/stages";
+import { SALES_STAGES, isSalesPipeline } from "@/lib/hubspot/stages";
 import {
   lookupSlackUserByEmail,
   openDmChannel,
@@ -481,7 +481,9 @@ async function pickDeal(dealIds: string[]): Promise<HsObject | null> {
   const r = await hsRequest<{ results: HsObject[] }>("POST", "/crm/v3/objects/deals/batch/read", {
     properties: DEAL_PROPS_READ, inputs: dealIds.slice(0, 50).map((id) => ({ id })),
   });
-  const deals = r.results ?? [];
+  // Sales deals only: a call's plan / price notes belong on the sale, and a firm
+  // in onboarding has an open Customer Success deal beside it.
+  const deals = (r.results ?? []).filter((d) => isSalesPipeline(d.properties.pipeline));
   const open = deals.filter((d) => d.properties.dealstage !== SALES_STAGES.closedLost && d.properties.dealstage !== SALES_STAGES.closedWon);
   const byNewest = (a: HsObject, b: HsObject) => (b.createdAt ?? "").localeCompare(a.createdAt ?? "");
   return [...open].sort(byNewest)[0] ?? [...deals].sort(byNewest)[0] ?? null;

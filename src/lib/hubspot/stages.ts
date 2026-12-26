@@ -3,6 +3,46 @@
  * re-fetched live, but ids are stable. */
 
 export const SALES_PIPELINE_ID = "default";
+/** Customer Success pipeline: one deal per firm, cached in `cs_deals` and never
+ * in `deals`, so it can never count in a sales funnel or as revenue won. */
+export const CS_PIPELINE_ID = "3998848195";
+
+export const CS_STAGES = {
+  attorneyOnboardingScheduled: "5778719933",
+  discoveryCallScheduled: "5778719932",
+  onboardingNoShow: "5778719934",
+  firstCasePending: "5778719935",
+  firstCaseSubmitted: "5778719936",
+  teamOnboarding: "5778719937",
+  activated: "5778719938",
+  activeAccount: "5778719940",
+  reengagement: "5778719941",
+  cancelledOrPaused: "5778719943",
+  didNotStart: "5778719942",
+} as const;
+
+/** Board order. */
+export const CS_STAGE_ORDER: string[] = Object.values(CS_STAGES);
+
+export const CS_STAGE_LABELS: Record<string, string> = {
+  [CS_STAGES.attorneyOnboardingScheduled]: "Attorney Onboarding Scheduled",
+  [CS_STAGES.discoveryCallScheduled]: "Discovery Call Scheduled",
+  [CS_STAGES.onboardingNoShow]: "Initial Onboarding No-Show",
+  [CS_STAGES.firstCasePending]: "First Case Submission Pending",
+  [CS_STAGES.firstCaseSubmitted]: "First Case Submitted",
+  [CS_STAGES.teamOnboarding]: "Team Onboarding In Progress",
+  [CS_STAGES.activated]: "Activated / Training Completed",
+  [CS_STAGES.activeAccount]: "Active Account",
+  [CS_STAGES.reengagement]: "Re-engagement Required",
+  [CS_STAGES.cancelledOrPaused]: "Cancellation / Pause",
+  [CS_STAGES.didNotStart]: "Did Not Start",
+};
+
+/** Whether a HubSpot deal belongs in the sales cache. A deal with no pipeline
+ * value predates the second pipeline and is a sales deal. */
+export function isSalesPipeline(pipeline: string | null | undefined): boolean {
+  return !pipeline || pipeline === SALES_PIPELINE_ID;
+}
 
 export const SALES_STAGES = {
   /** Added 2026-10-13: every new Meta form fill lands here under Alex. */

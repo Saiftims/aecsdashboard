@@ -4,7 +4,7 @@ import {
   HubSpotError, hsListAll, hsListModifiedSince, hsListOwners, hsRequest,
   type HsObject,
 } from "@/lib/hubspot/client";
-import { SALES_STAGE_LABELS } from "@/lib/hubspot/stages";
+import { CS_PIPELINE_ID, CS_STAGE_LABELS, SALES_STAGE_LABELS, isSalesPipeline } from "@/lib/hubspot/stages";
 import {
   HS_COMMUNICATION_CHANNELS, callOutcome, channelFromText, placedByHubSpot,
 } from "@/lib/activity-channels";
@@ -168,11 +168,13 @@ async function purgeStale(
  * and 40 of those (Furmanski / Castillo, 7-8 Oct 2026) read as Meta form fills
  * until purged. Recent deals are re-checked by id on every run; the whole
  * table is still only reconciled on a full sync. */
-async function purgeDeletedRecentDeals(sb: ReturnType<typeof supabaseService>, days = 14) {
+async function purgeDeletedRecentDeals(
+  sb: ReturnType<typeof supabaseService>, table: "deals" | "cs_deals", days = 14,
+) {
   const since = new Date(Date.now() - days * 86_400_000).toISOString();
   const { data } = await must(
-    "purgeDeletedRecentDeals read",
-    sb.from("deals").select("hubspot_id").gte("hs_created_at", since),
+    `purgeDeletedRecentDeals read ${table}`,
+    sb.from(table).select("hubspot_id").gte("hs_created_at", since),
   );
   if (!data?.length) return 0;
   const ids = data.map((d) => d.hubspot_id as string);
@@ -186,7 +188,7 @@ async function purgeDeletedRecentDeals(sb: ReturnType<typeof supabaseService>, d
   }
   const gone = ids.filter((id) => !alive.has(id));
   if (!gone.length) return 0;
-  await must("purgeDeletedRecentDeals delete", sb.from("deals").delete().in("hubspot_id", gone));
+  await must(`purgeDeletedRecentDeals delete ${table}`, sb.from(table).delete().in("hubspot_id", gone));
   return gone.length;
 }
 
@@ -271,7 +273,11 @@ export async function syncHubSpot(mode: "full" | "incremental", sinceMs?: number
   // Self-heal: drop blocked interview deals and delete them from HubSpot so the
   // upstream integration can't keep resurrecting them into the pipeline.
   const blockedDeals = allDeals.filter((d) => BLOCKED_DEAL_NAME.test(d.properties.dealname ?? ""));
-  const deals = allDeals.filter((d) => !BLOCKED_DEAL_NAME.test(d.properties.dealname ?? ""));
+  const liveDeals = allDeals.filter((d) => !BLOCKED_DEAL_NAME.test(d.properties.dealname ?? ""));
+  // Sales deals go to `deals`, Customer Success deals to `cs_deals` (see
+  // migration 0028). A deal in any other pipeline is cached in neither.
+  const deals = liveDeals.filter((d) => isSalesPipeline(d.properties.pipeline));
+  const csDeals = liveDeals.filter((d) => d.properties.pipeline === CS_PIPELINE_ID);
   if (env.hubspotWritesEnabled()) {
     for (const d of blockedDeals) {
       await hsRequest("DELETE", `/crm/v3/objects/deals/${d.id}`).catch(() => undefined);
@@ -308,6 +314,40 @@ export async function syncHubSpot(mode: "full" | "incremental", sinceMs?: number
       })),
       { onConflict: "hubspot_id" },
     ));
+  }
+
+  // ---- customer success deals (their own table) ----
+  stats.csDeals = csDeals.length;
+  fetchedIds.cs_deals = csDeals.map((d) => d.id);
+  if (csDeals.length) {
+    await must("cs_deals upsert", sb.from("cs_deals").upsert(
+      csDeals.map((d) => ({
+        hubspot_id: d.id,
+        name: d.properties.dealname,
+        stage: d.properties.dealstage,
+        stage_label: CS_STAGE_LABELS[d.properties.dealstage ?? ""] ?? d.properties.dealstage,
+        owner_id: d.properties.hubspot_owner_id,
+        ...(assocKnown(d, "companies")
+          ? { company_hubspot_id: assocIds(d, "companies")[0] ?? null } : {}),
+        ...(assocKnown(d, "contacts")
+          ? { primary_contact_id: assocIds(d, "contacts")[0] ?? null } : {}),
+        properties: d.properties,
+        hs_created_at: ts(d.properties.createdate),
+        hs_updated_at: ts(d.properties.hs_lastmodifieddate),
+        updated_at: new Date().toISOString(),
+      })),
+      { onConflict: "hubspot_id" },
+    ));
+  }
+  // A deal dragged from one pipeline to the other must leave the old table, or
+  // it would count in both until the next full sync.
+  const notSales = liveDeals.filter((d) => !isSalesPipeline(d.properties.pipeline)).map((d) => d.id);
+  const notCs = deals.map((d) => d.id);
+  for (let i = 0; i < notSales.length; i += 200) {
+    await must("deals pipeline-move delete", sb.from("deals").delete().in("hubspot_id", notSales.slice(i, i + 200)));
+  }
+  for (let i = 0; i < notCs.length; i += 200) {
+    await must("cs_deals pipeline-move delete", sb.from("cs_deals").delete().in("hubspot_id", notCs.slice(i, i + 200)));
   }
 
   // ---- engagements (always full: volumes are small; search API not available
@@ -393,10 +433,12 @@ export async function syncHubSpot(mode: "full" | "incremental", sinceMs?: number
   if (!engagementScopeMissing) stats.activitiesPurged = await purgeStale(sb, "activities", activityIds);
   if (mode === "full") {
     stats.dealsPurged = await purgeStale(sb, "deals", fetchedIds.deals ?? []);
+    stats.csDealsPurged = await purgeStale(sb, "cs_deals", fetchedIds.cs_deals ?? []);
     stats.contactsPurged = await purgeStale(sb, "contacts", fetchedIds.contacts ?? []);
     stats.companiesPurged = await purgeStale(sb, "companies", fetchedIds.companies ?? []);
   } else {
-    stats.deletedDealsPurged = await purgeDeletedRecentDeals(sb);
+    stats.deletedDealsPurged = await purgeDeletedRecentDeals(sb, "deals");
+    stats.deletedCsDealsPurged = await purgeDeletedRecentDeals(sb, "cs_deals");
   }
 
   return stats;

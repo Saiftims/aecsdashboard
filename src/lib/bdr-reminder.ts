@@ -7,7 +7,7 @@
  * Block Kit DM putting Meta / FlyTech leads first. */
 import { env } from "@/lib/env";
 import { hsRequest, type HsObject } from "@/lib/hubspot/client";
-import { SALES_STAGE_LABELS } from "@/lib/hubspot/stages";
+import { SALES_PIPELINE_ID, SALES_STAGE_LABELS } from "@/lib/hubspot/stages";
 import { loadMetaSheetRows } from "@/lib/meta-leads";
 import {
   lookupSlackUserByEmail,
@@ -182,7 +182,10 @@ export async function collectBdrReminderLeads(opts: {
       limit: 50,
     }).catch(() => ({ results: [] as HsObject[] })),
     hsRequest<{ results: HsObject[] }>("POST", "/crm/v3/objects/deals/search", {
-      filterGroups: [{ filters: [{ propertyName: "createdate", operator: "GTE", value: String(since24hMs) }] }],
+      filterGroups: [{ filters: [
+        { propertyName: "createdate", operator: "GTE", value: String(since24hMs) },
+        { propertyName: "pipeline", operator: "EQ", value: SALES_PIPELINE_ID },
+      ] }],
       sorts: [{ propertyName: "createdate", direction: "DESCENDING" }],
       properties: ["dealname", "dealstage", "createdate", "hubspot_owner_id", "sw_lead_source", "sw_meta_ad"],
       limit: 50,
