@@ -47,7 +47,7 @@ import {
   type Verdict,
 } from "@/lib/demo-outcome";
 import { hsClearProperties, hsDelete, hsUpdateProperties } from "@/lib/hubspot/client";
-import { SALES_STAGE_LABELS, SALES_STAGES } from "@/lib/hubspot/stages";
+import { OPEN_SALES_STAGES, SALES_STAGE_LABELS, SALES_STAGES } from "@/lib/hubspot/stages";
 import { loadSettings } from "@/lib/settings";
 import { must, selectAll, supabaseService } from "@/lib/supabase/server";
 
@@ -532,6 +532,43 @@ export async function syncCalendly(opts: { dryRun?: boolean; autoMoves?: boolean
   }
   if (opts.dryRun) return { events: events.length, invitees: people.size, judgements };
 
+  // 3b. Onboarding calls: record date, appointment and outcome on the deal.
+  // `sync/stage-moves.ts` moves the deal from these fields.
+  let onboardingUpdated = 0;
+  if (autoMoves) {
+    for (const [email, p] of onboarding) {
+      const at = p.nextUpcoming ?? p.lastPast;
+      const contactId = contactByEmail.get(email);
+      if (!at || !contactId) continue;
+      const mine = dealsByContact.get(contactId) ?? [];
+      const deal = mine.find((d) => OPEN_SALES_STAGES.has(d.stage ?? "")) ?? mine.find((d) => d.stage === SALES_STAGES.closedWon);
+      if (!deal) continue;
+      const cur = (k: string) => String(deal.properties?.[k] ?? "");
+      const date = at.toISOString().slice(0, 10);
+      const sameDate = cur("sw_onboarding_date").slice(0, 10) === date;
+      const upd: Record<string, string> = {};
+      if (!sameDate) upd.sw_onboarding_date = date;
+      if (p.nextUpcoming && !sameDate) upd.sw_onboarding_appointment = "confirmed";
+      // A result typed for this appointment is the rep's and stays.
+      let clear = false;
+      if (p.nextUpcoming) {
+        clear = !sameDate && cur("sw_onboarding_outcome") !== "";
+      } else if (!sameDate || !cur("sw_onboarding_outcome")) {
+        const who = { email, name: p.name, contactId, dealIds: mine.map((d) => d.hubspot_id) };
+        const v = judgeDemo({ now, slots: p.slots.map((s) => slotFacts(evidence, s, who)), markedAttended: false }).outcome;
+        if (v) upd.sw_onboarding_outcome = v;
+      }
+      if (!Object.keys(upd).length && !clear) continue;
+      const res = await hsUpdateProperties("deals", deal.hubspot_id, upd);
+      const ok = res.ok && (!clear || (await hsClearProperties("deals", deal.hubspot_id, ["sw_onboarding_outcome"])).ok);
+      if (!ok) continue;
+      onboardingUpdated += 1;
+      await must(`deals onboarding ${deal.hubspot_id}`, sb.from("deals").update({
+        properties: { ...(deal.properties ?? {}), ...upd, ...(clear ? { sw_onboarding_outcome: "" } : {}) },
+      }).eq("hubspot_id", deal.hubspot_id));
+    }
+  }
+
   // 4. Non-Calendly deals sitting in Demo Completed:
   //    - If Read.ai captured an empty room / internal-only session, OR a HubSpot
   //      meeting was marked NO_SHOW (and there is NO positive attendance
@@ -637,7 +674,7 @@ export async function syncCalendly(opts: { dryRun?: boolean; autoMoves?: boolean
   const interviews = await purgeInterviews(interviewees, new Map([...people, ...onboarding]), contacts, deals);
 
   return {
-    events: events.length, invitees: people.size, onboardingInvitees: onboarding.size, demoDatesUpdated: updated,
+    events: events.length, invitees: people.size, onboardingInvitees: onboarding.size, onboardingUpdated, demoDatesUpdated: updated,
     markedAttended: attended, flaggedNoShow: noShows, noShowRebooked: rebooked,
     movedBackToBooked, handMovedStamped: handMoved, ...interviews,
   };

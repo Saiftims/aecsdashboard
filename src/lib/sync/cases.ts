@@ -939,6 +939,7 @@ export async function computeRollups() {
     if (!d.company_hubspot_id) continue;
     dealsByCompany.set(d.company_hubspot_id, [...(dealsByCompany.get(d.company_hubspot_id) ?? []), d]);
   }
+  const autoMoves = (await loadSettings()).autoStageMoves;
   const { paid } = await loadPaidFirms({ companies: companies ?? [], deals: deals ?? [] });
   const existingHandoffCompanies = new Set((handoffs ?? []).map((h) => h.company_hubspot_id));
 
@@ -1125,7 +1126,8 @@ export async function computeRollups() {
     // existed when the case landed. A deal opened after that is a re-engagement or
     // duplicate: back-dating it to an old first case would double-count the win and
     // silently bury a live demo.
-    if (usage.firstCaseAt && paid.has(company.hubspot_id)) {
+    // With automatic moves on, `sync/stage-moves.ts` does this on payment alone.
+    if (usage.firstCaseAt && paid.has(company.hubspot_id) && !autoMoves) {
       const alreadyWon = companyDeals.some((d) => d.stage === SALES_STAGES.closedWon);
       const firstCaseMs = new Date(usage.firstCaseAt).getTime();
       const eligible = alreadyWon ? [] : companyDeals

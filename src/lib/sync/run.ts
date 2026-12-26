@@ -17,12 +17,13 @@ import { syncMetaLeads, syncMetaSpend } from "@/lib/sync/meta";
 import { syncReadAi } from "@/lib/sync/readai";
 import { backfillPending, pollConnected } from "@/lib/sync/readai-backfill";
 import { syncReconcileContacts } from "@/lib/sync/reconcile-contacts";
+import { syncStageMoves } from "@/lib/sync/stage-moves";
 
 export type SyncKind =
   | "hubspot_incremental" | "hubspot_full" | "calendly" | "cases" | "rollup"
   | "quo" | "quo_full" | "quo_messages_full" | "stripe" | "meta" | "meta_full"
   | "meta_spend" | "meta_spend_full" | "readai"
-  | "reconcile_contacts" | "reconcile_contacts_full";
+  | "reconcile_contacts" | "reconcile_contacts_full" | "stage_moves";
 
 /** Kinds recorded in `sync_runs` that are not run by `runSync` itself. */
 export type RecordedKind =
@@ -207,6 +208,7 @@ async function runKind(sb: Sb, kind: SyncKind): Promise<Record<string, unknown>>
   if (kind === "reconcile_contacts" || kind === "reconcile_contacts_full") {
     return syncReconcileContacts({ full: kind === "reconcile_contacts_full" });
   }
+  if (kind === "stage_moves") return syncStageMoves();
   throw new Error(`unknown sync kind ${kind satisfies never}`);
 }
 

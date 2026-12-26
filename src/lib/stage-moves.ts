@@ -1,0 +1,166 @@
+/** Which deals recorded facts should move, and where (owner, 2026-12-26).
+ *
+ * Pure: facts in, moves out. Demo results are handled in `demo-outcome.ts`;
+ * this covers onboarding, payment, first case and cancellation, in both the
+ * Sales and the Customer Success (CS) pipeline.
+ *
+ * Every move has a KEY naming the fact. The runner records the key and never
+ * acts on it again, so a deal a person has since moved stays where they put it.
+ */
+import { CS_STAGES as CS, OPEN_SALES_STAGES, SALES_STAGES as S } from "@/lib/hubspot/stages";
+
+const DAY = 86_400_000;
+
+export interface MoveSalesDeal {
+  id: string; name: string | null; stage: string | null; companyId: string | null;
+  contactId: string | null; createdAt: string | null;
+  onboardingDate: string | null; onboardingOutcome: string | null;
+}
+export interface MoveCsDeal { id: string; stage: string | null }
+export interface MoveFirm {
+  id: string; name: string | null;
+  /** First payment or plan start; null = not paid. `since` null = paid, date unknown. */
+  paid: { since: string | null; why: string; livePlan: boolean } | null;
+  pausedSubId: string | null;
+  /** Had a plan, has none now. */
+  cancelledAt: string | null;
+  firstCaseAt: string | null;
+  lastCaseAt: string | null;
+  sales: MoveSalesDeal[];
+  cs: MoveCsDeal | null;
+}
+export interface StageMove {
+  key: string;
+  subject: string;
+  pipeline: "sales" | "cs";
+  /** null = create the firm's CS deal. */
+  dealId: string | null;
+  companyId: string | null;
+  name: string | null;
+  from: string | null;
+  to: string;
+  why: string;
+  closeDate?: string;
+}
+
+const CS_CLOSED = new Set<string>([CS.cancelledOrPaused, CS.didNotStart]);
+const CS_BEFORE_CASE = new Set<string>([
+  CS.attorneyOnboardingScheduled, CS.discoveryCallScheduled, CS.onboardingNoShow, CS.firstCasePending,
+]);
+const CS_APPOINTMENT = new Set<string>([CS.attorneyOnboardingScheduled, CS.discoveryCallScheduled]);
+const SALES_ONBOARDING = new Set<string>([S.onboardingScheduled, S.onboardingNoShow, S.onboardingCompleted]);
+
+const day = (v: string | null) => (v ?? "").slice(0, 10);
+
+/** Days without a case after which a firm needs CS to reach out. */
+export const QUIET_DAYS = 60;
+
+/** Where a firm's CS deal starts, from everything known about it today. */
+export function csStartStage(f: MoveFirm, now: Date): { stage: string; why: string } | null {
+  const deal = onboardingDeal(f.sales);
+  if (f.cancelledAt && !f.paid?.livePlan) return { stage: CS.cancelledOrPaused, why: `plan cancelled ${day(f.cancelledAt)}` };
+  if (f.pausedSubId) return { stage: CS.cancelledOrPaused, why: "Stripe plan paused" };
+  if (f.firstCaseAt) {
+    const quiet = Math.floor((now.getTime() - Date.parse(f.lastCaseAt ?? f.firstCaseAt)) / DAY);
+    if (quiet >= QUIET_DAYS) return { stage: CS.reengagement, why: `no case for ${quiet} days` };
+    if (now.getTime() - Date.parse(f.firstCaseAt) < 30 * DAY) return { stage: CS.firstCaseSubmitted, why: `first case ${day(f.firstCaseAt)}` };
+    return { stage: CS.activeAccount, why: `last case ${quiet} days ago` };
+  }
+  if (deal?.stage === S.onboardingNoShow || (deal?.onboardingOutcome === "no_show" && deal.stage !== S.onboardingCompleted)) {
+    return { stage: CS.onboardingNoShow, why: "missed the onboarding appointment" };
+  }
+  if (deal && (deal.stage === S.onboardingCompleted || deal.onboardingOutcome === "attended")) {
+    return { stage: CS.firstCasePending, why: "onboarding held, no case yet" };
+  }
+  if (deal) return { stage: CS.attorneyOnboardingScheduled, why: `onboarding booked${deal.onboardingDate ? ` for ${day(deal.onboardingDate)}` : ""}` };
+  if (f.paid) return { stage: CS.firstCasePending, why: `${f.paid.why}, no case yet` };
+  return null;
+}
+
+/** The deal that carries the firm's onboarding, if any. Lost and parked deals
+ * do not count: the appointment on them is history. */
+function onboardingDeal(sales: MoveSalesDeal[]): MoveSalesDeal | null {
+  return sales.find((d) => SALES_ONBOARDING.has(d.stage ?? ""))
+    ?? sales.find((d) => d.onboardingDate && (OPEN_SALES_STAGES.has(d.stage ?? "") || d.stage === S.closedWon))
+    ?? null;
+}
+
+/** Onboarding moves on one sales deal. Works without a company. */
+export function planOnboarding(d: MoveSalesDeal, today: string): StageMove[] {
+  const stage = d.stage ?? "", date = day(d.onboardingDate);
+  if (!date) return [];
+  const mv = (fact: string, to: string, why: string): StageMove[] => [{
+    key: `deal:${d.id}:${fact}:${date}`, subject: d.id, pipeline: "sales", dealId: d.id,
+    companyId: d.companyId, name: d.name, from: d.stage, to, why,
+  }];
+  if (d.onboardingOutcome === "attended") {
+    return stage === S.onboardingScheduled || stage === S.onboardingNoShow
+      ? mv("onboarding_attended", S.onboardingCompleted, `onboarding held ${date}`) : [];
+  }
+  if (d.onboardingOutcome === "no_show") {
+    return stage === S.onboardingScheduled ? mv("onboarding_no_show", S.onboardingNoShow, `missed onboarding ${date}`) : [];
+  }
+  if (date >= today && OPEN_SALES_STAGES.has(stage) && stage !== S.onboardingScheduled && stage !== S.onboardingCompleted) {
+    return mv("onboarding_booked", S.onboardingScheduled, `onboarding booked for ${date}`);
+  }
+  return [];
+}
+
+export function planFirm(f: MoveFirm, now: Date): StageMove[] {
+  const out: StageMove[] = [];
+  const today = now.toISOString().slice(0, 10);
+
+  // ---- Closed Won: the firm has paid. At most one deal per firm, and only one
+  // that already existed then; a later deal is a re-engagement or a duplicate.
+  let wonDealId: string | null = null;
+  if (f.paid && !f.sales.some((d) => d.stage === S.closedWon)) {
+    const paidMs = f.paid.since ? Date.parse(f.paid.since) : now.getTime();
+    const d = f.sales
+      .filter((x) => OPEN_SALES_STAGES.has(x.stage ?? "") && (!x.createdAt || Date.parse(x.createdAt) <= paidMs + DAY))
+      .sort((a, b) => String(a.createdAt ?? "").localeCompare(String(b.createdAt ?? "")))[0];
+    if (d) {
+      wonDealId = d.id;
+      out.push({
+        key: `deal:${d.id}:paid`, subject: d.id, pipeline: "sales", dealId: d.id, companyId: f.id,
+        name: d.name, from: d.stage, to: S.closedWon, why: f.paid.why,
+        closeDate: f.paid.since ?? now.toISOString(),
+      });
+    }
+  }
+  for (const d of f.sales) if (d.id !== wonDealId) out.push(...planOnboarding(d, today));
+
+  // ---- Customer Success ----
+  const cs = (fact: string, to: string, why: string): StageMove => ({
+    key: `firm:${f.id}:${fact}`, subject: f.id, pipeline: "cs", dealId: f.cs?.id ?? null,
+    companyId: f.id, name: f.name, from: f.cs?.stage ?? null, to, why,
+  });
+  if (!f.cs) {
+    const start = csStartStage(f, now);
+    if (start) out.push(cs("cs_open", start.stage, start.why));
+    return out;
+  }
+  const stage = f.cs.stage ?? "";
+  if (CS_CLOSED.has(stage)) return out;
+  if (f.cancelledAt && !f.paid?.livePlan) {
+    out.push(cs(`cs_cancelled:${day(f.cancelledAt)}`, CS.cancelledOrPaused, `plan cancelled ${day(f.cancelledAt)}`));
+    return out;
+  }
+  if (f.pausedSubId) {
+    out.push(cs(`cs_paused:${f.pausedSubId}`, CS.cancelledOrPaused, "Stripe plan paused"));
+    return out;
+  }
+  if (f.firstCaseAt) {
+    if (CS_BEFORE_CASE.has(stage)) out.push(cs("cs_first_case", CS.firstCaseSubmitted, `first case ${day(f.firstCaseAt)}`));
+    return out;
+  }
+  const d = onboardingDeal(f.sales), date = day(d?.onboardingDate ?? null);
+  if (!d || !date) return out;
+  if (d.onboardingOutcome === "no_show") {
+    if (CS_APPOINTMENT.has(stage)) out.push(cs(`cs_onboarding_no_show:${date}`, CS.onboardingNoShow, `missed onboarding ${date}`));
+  } else if (d.onboardingOutcome === "attended") {
+    if (CS_APPOINTMENT.has(stage) || stage === CS.onboardingNoShow) out.push(cs(`cs_onboarding_attended:${date}`, CS.firstCasePending, `onboarding held ${date}`));
+  } else if (date >= today && stage === CS.onboardingNoShow) {
+    out.push(cs(`cs_onboarding_booked:${date}`, CS.attorneyOnboardingScheduled, `onboarding re-booked for ${date}`));
+  }
+  return out;
+}
