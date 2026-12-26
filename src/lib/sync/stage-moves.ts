@@ -3,8 +3,8 @@
  * Writes nothing while the `auto_stage_moves` setting is off, and refuses to
  * write until a baseline exists: `?baseline=1` records everything that already
  * holds, so switching on moves no old deal in bulk. `?dryRun=1` lists.
- * `?csBackfill=1` opens the CS deals for existing customers (owner's approval
- * first). Existing deals are otherwise moved by the one-off migration.
+ * `?csBackfill=1` opens the CS deals for existing customers, switch on or off
+ * (owner's approval first). Existing deals are otherwise moved by the one-off migration.
  */
 import { hsCreateObject, hsUpdateProperties, ASSOC } from "@/lib/hubspot/client";
 import { CS_PIPELINE_ID, CS_STAGE_LABELS, SALES_STAGE_LABELS, SALES_STAGES } from "@/lib/hubspot/stages";
@@ -105,8 +105,10 @@ export async function syncStageMoves(opts: { dryRun?: boolean; baseline?: boolea
     return { due: due.length, moves: due.map((m) => ({ ...m, fromLabel: label(m, m.from), toLabel: label(m, m.to) })) };
   }
   const on = (await loadSettings()).autoStageMoves;
-  if (!on) return { switchedOff: true, due: due.length };
-  if (!done.has(BASELINE_KEY)) throw new Error("automatic stage moves are on but no baseline has been recorded - run ?baseline=1 first");
+  // The CS backfill is a one-off the owner approves by itself, so it runs with
+  // the switch off; it opens CS deals only and never touches an existing deal.
+  if (!on && !opts.csBackfill) return { switchedOff: true, due: due.length };
+  if (!opts.csBackfill && !done.has(BASELINE_KEY)) throw new Error("automatic stage moves are on but no baseline has been recorded - run ?baseline=1 first");
   if (!opts.csBackfill && due.length > MAX_PER_RUN) throw new Error(`${due.length} automatic stage moves due at once (limit ${MAX_PER_RUN}) - nothing moved, check the dry run`);
 
   const companyBy = new Map(companies.map((c) => [c.hubspot_id, c]));
