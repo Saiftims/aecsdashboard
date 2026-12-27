@@ -4,16 +4,17 @@ import { postToMarketing, postToSales } from "@/lib/slack/channels";
 
 export const maxDuration = 60;
 
-/** POST `{channel: "marketing" | "sales", text, blocks?}`: lets the Python agent
+/** POST `{channel: "marketing" | "sales", text, blocks?, fallback?}`: lets the Python agent
  * post to #marketing without holding the bot token itself. */
 export async function POST(req: NextRequest) {
   const denied = cronUnauthorized(req);
   if (denied) return denied;
-  const b = (await req.json().catch(() => ({}))) as { channel?: string; text?: string; blocks?: Record<string, unknown>[] };
+  const b = (await req.json().catch(() => ({}))) as { channel?: string; text?: string; blocks?: Record<string, unknown>[]; fallback?: boolean };
   if (!b.text || (b.channel !== "marketing" && b.channel !== "sales")) {
     return NextResponse.json({ ok: false, error: "channel (marketing|sales) and text are required" }, { status: 400 });
   }
-  const r = await (b.channel === "marketing" ? postToMarketing : postToSales)({ text: b.text, blocks: b.blocks });
+  const payload = { text: b.text, blocks: b.blocks };
+  const r = b.channel === "marketing" ? await postToMarketing(payload, b.fallback !== false) : await postToSales(payload);
   return NextResponse.json(r, { status: r.ok ? 200 : 502 });
 }
 

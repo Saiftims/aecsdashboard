@@ -21,12 +21,13 @@ export async function postToSales(payload: SlackMessagePayload): Promise<SlackDe
   } catch (e) { return { ok: false, channel: null, error: msg(e) }; }
 }
 
-export async function postToMarketing(payload: SlackMessagePayload): Promise<SlackDelivery> {
+export async function postToMarketing(payload: SlackMessagePayload, fallback = true): Promise<SlackDelivery> {
   let error: string;
   try {
     await postBotMessages(env.slackMarketingChannel(), [payload]);
     return { ok: true, channel: "marketing" };
   } catch (e) { error = msg(e); }
+  if (!fallback) return { ok: false, channel: null, error };
   console.error(`[slack] #marketing post failed, using #sales: ${error}`);
   return { ...(await postToSales(payload)), error };
 }
