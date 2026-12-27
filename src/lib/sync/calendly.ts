@@ -744,11 +744,11 @@ async function announceNewBookings(
       const deal = dealOf(b.email);
       const contactId = contactByEmail.get(b.email);
       const contact = contactId
-        ? (await sb.from("contacts").select("phone, properties").eq("hubspot_id", contactId).maybeSingle()).data as { phone?: string | null; properties?: Record<string, unknown> | null } | null
+        ? (await sb.from("contacts").select("properties").eq("hubspot_id", contactId).maybeSingle()).data as { properties?: Record<string, unknown> | null } | null
         : null;
       const text = (v: unknown) => (typeof v === "string" && v.trim() ? v.trim() : null);
       const payload = demoBookedMessage(b, deal ? {
-        id: deal.hubspot_id, name: deal.name, company: text(contact?.properties?.company), phone: text(contact?.phone),
+        id: deal.hubspot_id, name: deal.name, company: text(contact?.properties?.company), phone: text(contact?.properties?.phone),
         source: text(deal.properties?.sw_lead_source), ad: text(deal.properties?.sw_meta_ad),
       } : null, env.hubspotPortalId());
       // Claim before posting, so an overlapping run does not post it twice.
