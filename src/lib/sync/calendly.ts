@@ -46,10 +46,13 @@ import {
   type PastSlot,
   type Verdict,
 } from "@/lib/demo-outcome";
+import { bookingKey, bookingsToAnnounce, demoBookedMessage, pruneAnnounced, type NewBooking } from "@/lib/demo-booked";
+import { env } from "@/lib/env";
 import { hsClearProperties, hsDelete, hsUpdateProperties } from "@/lib/hubspot/client";
 import { guardStageMove } from "@/lib/hubspot/stage-history";
 import { OPEN_SALES_STAGES, SALES_STAGE_LABELS, SALES_STAGES } from "@/lib/hubspot/stages";
 import { loadSettings } from "@/lib/settings";
+import { postToSales } from "@/lib/slack/channels";
 import { must, selectAll, supabaseService } from "@/lib/supabase/server";
 
 const BASE = "https://api.calendly.com";
@@ -398,6 +401,7 @@ export async function syncCalendly(opts: { dryRun?: boolean; autoMoves?: boolean
   // 2. invitees per event -> per-email aggregation
   const people = new Map<string, Booked>();
   const onboarding = new Map<string, Booked>();
+  const newBookings: NewBooking[] = [];
   // Interview invitees: email -> name as booked (HubSpot's integration names
   // a contact-less deal after the invitee, so the name is the only key then).
   const interviewees = new Map<string, string>();
@@ -408,7 +412,7 @@ export async function syncCalendly(opts: { dryRun?: boolean; autoMoves?: boolean
     // A cancelled event only matters for the interview purge.
     if (!isInterview && ev.status !== "active") continue;
     const invitees = await calGet<{
-      collection: { email?: string; name?: string; no_show?: unknown }[];
+      collection: { email?: string; name?: string; no_show?: unknown; old_invitee?: string | null }[];
     }>(`${ev.uri}/invitees`, { count: "100" });
     for (const inv of invitees.collection ?? []) {
       const email = (inv.email ?? "").trim().toLowerCase();
@@ -418,6 +422,13 @@ export async function syncCalendly(opts: { dryRun?: boolean; autoMoves?: boolean
         continue;
       }
       const bucket = isOnboardingEvent(ev) ? onboarding : people;
+      if (bucket === people && ev.created_at) {
+        newBookings.push({
+          uri: ev.uri, email, name: (inv.name ?? "").trim(), start, bookedAt: new Date(ev.created_at),
+          hosts: (ev.event_memberships ?? []).map((m) => (m.user_name ?? m.user_email ?? "").trim()).filter(Boolean),
+          rescheduled: Boolean(inv.old_invitee),
+        });
+      }
       const p = bucket.get(email) ?? { name: (inv.name ?? "").trim(), nextUpcoming: null, bookedAt: null, lastPast: null, slots: [] };
       if (start > now) {
         if (!p.nextUpcoming || start < p.nextUpcoming) {
@@ -696,14 +707,59 @@ export async function syncCalendly(opts: { dryRun?: boolean; autoMoves?: boolean
     }
   }
 
+  // Tell #sales about new bookings. Runs last so it can link the deal.
+  const demosAnnounced = await announceNewBookings(newBookings, contactByEmail, dealsByContact, now);
+
   // 5. interviews out of the CRM (see header).
   const interviews = await purgeInterviews(interviewees, new Map([...people, ...onboarding]), contacts, deals);
 
   return {
     events: events.length, invitees: people.size, onboardingInvitees: onboarding.size, onboardingUpdated, demoDatesUpdated: updated,
     markedAttended: attended, flaggedNoShow: noShows, noShowRebooked: rebooked,
-    movedBackToBooked, leftWhereAPersonPutIt: leftByHand, handMovedStamped: handMoved, ...interviews,
+    movedBackToBooked, leftWhereAPersonPutIt: leftByHand, handMovedStamped: handMoved, demosAnnounced, ...interviews,
   };
+}
+
+const ANNOUNCED_KEY = "demo_booked_announced";
+
+/** Post each new booking to #sales once. A Slack or settings failure is logged
+ * and retried on the next run; it never fails the Calendly sync. */
+async function announceNewBookings(
+  bookings: NewBooking[],
+  contactByEmail: Map<string, string>,
+  dealsByContact: Map<string, { hubspot_id: string; name: string | null; properties: Record<string, unknown> | null }[]>,
+  now: Date,
+): Promise<number> {
+  const dealOf = (email: string) => (dealsByContact.get(contactByEmail.get(email) ?? "") ?? [])[0];
+  if (!bookings.some((b) => now.getTime() - b.bookedAt.getTime() < 86_400_000)) return 0;
+  const sb = supabaseService();
+  let posted = 0;
+  try {
+    const row = await must("settings demo_booked_announced read",
+      sb.from("settings").select("value").eq("key", ANNOUNCED_KEY).maybeSingle()) as { value?: Record<string, string> } | null;
+    const announced = pruneAnnounced(row?.value ?? {}, now);
+    const save = () => must("settings demo_booked_announced", sb.from("settings").upsert(
+      { key: ANNOUNCED_KEY, value: announced, updated_at: new Date().toISOString() }, { onConflict: "key" }));
+    for (const b of bookingsToAnnounce(bookings, announced, (email) => Boolean(dealOf(email)), now)) {
+      const deal = dealOf(b.email);
+      const contactId = contactByEmail.get(b.email);
+      const contact = contactId
+        ? (await sb.from("contacts").select("phone, properties").eq("hubspot_id", contactId).maybeSingle()).data as { phone?: string | null; properties?: Record<string, unknown> | null } | null
+        : null;
+      const text = (v: unknown) => (typeof v === "string" && v.trim() ? v.trim() : null);
+      const payload = demoBookedMessage(b, deal ? {
+        id: deal.hubspot_id, name: deal.name, company: text(contact?.properties?.company), phone: text(contact?.phone),
+        source: text(deal.properties?.sw_lead_source), ad: text(deal.properties?.sw_meta_ad),
+      } : null, env.hubspotPortalId());
+      // Claim before posting, so an overlapping run does not post it twice.
+      announced[bookingKey(b)] = now.toISOString();
+      await save();
+      const r = await postToSales(payload);
+      if (r.ok) posted += 1;
+      else { delete announced[bookingKey(b)]; await save(); console.error(`[calendly] demo post failed: ${r.error}`); }
+    }
+  } catch (e) { console.error("[calendly] demo announcements failed", e); }
+  return posted;
 }
 
 const normName = (s: string | null | undefined) =>

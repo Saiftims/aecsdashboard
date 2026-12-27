@@ -8,6 +8,7 @@
  * run (with a day of overlap); `full` re-reads everything Meta still holds.
  * Upserts are keyed on Meta's leadgen id, so re-reading is idempotent. */
 import { createHash } from "node:crypto";
+import { postToMarketing } from "@/lib/slack/channels";
 import {
   ASSOC, hsAssociations, hsCreateObject, hsRequest, hsUpdateProperties, type HsObject,
 } from "@/lib/hubspot/client";
@@ -37,7 +38,7 @@ function stageFor(qualified: boolean | null): string {
   return qualified ? SALES_STAGES.mql : SALES_STAGES.unqualified;
 }
 
-/** Same shape as slack_notify.py's MQL alert so #sales reads consistently.
+/** Same shape as slack_notify.py's MQL alert so #marketing reads consistently.
  * A repeat (someone already in the pipeline submitting the form again) is
  * announced too - the owner wants every submission pinged (2026-10-15) - but
  * worded as a come-back with the deal's current stage, so nobody treats it as
@@ -53,8 +54,6 @@ export async function announceOnSlack(args: {
   /** The lead came from the in-house campaign, which FlyTech does not screen. */
   inHouse?: boolean;
 }): Promise<boolean> {
-  const url = env.slackWebhookUrl();
-  if (!url) return false;
   const dealUrl = `https://app-eu1.hubspot.com/contacts/${env.hubspotPortalId()}/record/0-3/${args.dealId}`;
   const owner = args.repeat ? (args.repeat.ownerId === CHRIS_OWNER_ID ? "Chris" : args.repeat.ownerId === ALEX_OWNER_ID ? "Alex" : "unassigned") : "Alex";
   const newStage = SALES_STAGE_LABELS[args.stage ?? SALES_STAGES.unqualified] ?? "Unqualified Lead";
@@ -83,10 +82,8 @@ export async function announceOnSlack(args: {
     { type: "section", text: { type: "mrkdwn", text: `${headline}\n*<${dealUrl}|${args.dealName}>*` } },
     { type: "section", text: { type: "mrkdwn", text: lines.join("\n") } },
   ];
-  try {
-    const r = await fetch(url, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ text, blocks }) });
-    return r.ok;
-  } catch { return false; }
+  // MQLs go to #marketing (owner, 2026-12-27), with #sales as the fallback.
+  return (await postToMarketing({ text, blocks })).ok;
 }
 
 /** When the HubSpot push went live; submissions before it are never pushed. */
