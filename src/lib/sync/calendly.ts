@@ -52,7 +52,7 @@ import { hsClearProperties, hsDelete, hsUpdateProperties } from "@/lib/hubspot/c
 import { guardStageMove } from "@/lib/hubspot/stage-history";
 import { OPEN_SALES_STAGES, SALES_STAGE_LABELS, SALES_STAGES } from "@/lib/hubspot/stages";
 import { loadSettings } from "@/lib/settings";
-import { postToSales } from "@/lib/slack/channels";
+import { DEMO_DM_EMAIL, postToSales, sendDm } from "@/lib/slack/channels";
 import { must, selectAll, supabaseService } from "@/lib/supabase/server";
 
 const BASE = "https://api.calendly.com";
@@ -736,10 +736,19 @@ async function announceNewBookings(
   let posted = 0;
   try {
     const { data: row } = await must("settings demo_booked_announced read",
-      sb.from("settings").select("value").eq("key", ANNOUNCED_KEY).maybeSingle());
+      sb.from("settings").select("value, updated_at").eq("key", ANNOUNCED_KEY).maybeSingle());
     const announced = pruneAnnounced((row?.value ?? {}) as Record<string, string>, now);
-    const save = () => must("settings demo_booked_announced", sb.from("settings").upsert(
-      { key: ANNOUNCED_KEY, value: announced, updated_at: new Date().toISOString() }, { onConflict: "key" }));
+    // Saves only if nobody else has since the read, so of two overlapping runs
+    // one claims the booking and the other stops here.
+    let version = (row?.updated_at ?? null) as string | null;
+    const save = async () => {
+      const next = { key: ANNOUNCED_KEY, value: announced, updated_at: new Date().toISOString() };
+      const { data } = await must("settings demo_booked_announced", version
+        ? sb.from("settings").update(next).eq("key", ANNOUNCED_KEY).eq("updated_at", version).select("updated_at")
+        : sb.from("settings").insert(next).select("updated_at"));
+      if (!data?.length) throw new Error("another run is announcing these bookings");
+      version = data[0].updated_at as string;
+    };
     for (const b of bookingsToAnnounce(bookings, announced, (email) => Boolean(dealOf(email)), now)) {
       const deal = dealOf(b.email);
       const contactId = contactByEmail.get(b.email);
@@ -755,7 +764,7 @@ async function announceNewBookings(
       announced[bookingKey(b)] = now.toISOString();
       await save();
       const r = await postToSales(payload);
-      if (r.ok) posted += 1;
+      if (r.ok) { posted += 1; await sendDm(DEMO_DM_EMAIL, payload); }
       else { delete announced[bookingKey(b)]; await save(); console.error(`[calendly] demo post failed: ${r.error}`); }
     }
   } catch (e) { console.error("[calendly] demo announcements failed", e); }

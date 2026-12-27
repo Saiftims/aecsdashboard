@@ -8,7 +8,7 @@
  * run (with a day of overlap); `full` re-reads everything Meta still holds.
  * Upserts are keyed on Meta's leadgen id, so re-reading is idempotent. */
 import { createHash } from "node:crypto";
-import { postToMarketing } from "@/lib/slack/channels";
+import { MQL_DM_EMAIL, postToMarketing, sendDm } from "@/lib/slack/channels";
 import {
   ASSOC, hsAssociations, hsCreateObject, hsRequest, hsUpdateProperties, type HsObject,
 } from "@/lib/hubspot/client";
@@ -83,7 +83,10 @@ export async function announceOnSlack(args: {
     { type: "section", text: { type: "mrkdwn", text: lines.join("\n") } },
   ];
   // MQLs go to #marketing (owner, 2026-12-27), with #sales as the fallback.
-  return (await postToMarketing({ text, blocks })).ok;
+  const posted = await postToMarketing({ text, blocks });
+  // Alex is messaged for a new MQL, not for a lead who came back.
+  if (!args.repeat) await sendDm(MQL_DM_EMAIL, { text, blocks });
+  return posted.ok;
 }
 
 /** When the HubSpot push went live; submissions before it are never pushed. */
