@@ -735,9 +735,9 @@ async function announceNewBookings(
   const sb = supabaseService();
   let posted = 0;
   try {
-    const row = await must("settings demo_booked_announced read",
-      sb.from("settings").select("value").eq("key", ANNOUNCED_KEY).maybeSingle()) as { value?: Record<string, string> } | null;
-    const announced = pruneAnnounced(row?.value ?? {}, now);
+    const { data: row } = await must("settings demo_booked_announced read",
+      sb.from("settings").select("value").eq("key", ANNOUNCED_KEY).maybeSingle());
+    const announced = pruneAnnounced((row?.value ?? {}) as Record<string, string>, now);
     const save = () => must("settings demo_booked_announced", sb.from("settings").upsert(
       { key: ANNOUNCED_KEY, value: announced, updated_at: new Date().toISOString() }, { onConflict: "key" }));
     for (const b of bookingsToAnnounce(bookings, announced, (email) => Boolean(dealOf(email)), now)) {
