@@ -11,7 +11,9 @@ import { LogoRetention } from "@/components/logo-retention";
 import { DemosPerLead } from "@/components/demos-per-lead";
 import { SpeedToLead } from "@/components/speed-to-lead";
 import { UnitEconomics } from "@/components/unit-economics";
+import { OnboardingReview } from "@/components/onboarding-review";
 import { observedRetention } from "@/lib/observed-churn";
+import { onboardingReport } from "@/lib/onboarding-report";
 import { CHANNEL_LABELS, OTHER_CHANNELS } from "@/lib/activity-channels";
 import {
   activityReport, billingRetentionReport, retentionReport,
@@ -39,7 +41,7 @@ export default async function ActivityPage() {
   const user = await currentAppUser();
   if (!user) redirect("/login");
 
-  const [report, retention, billing, unitEcon, leads, speed, perLead] = await Promise.all([
+  const [report, retention, billing, unitEcon, leads, speed, perLead, onboarding] = await Promise.all([
     // Everyone sees the whole team (owner, 2026-10-27: "let everyone see everything").
     activityReport(null),
     retentionReport(),
@@ -48,6 +50,7 @@ export default async function ActivityPage() {
     loadSettings().then((s) => leadsReport(s.dashboardTimezone)),
     speedToLeadReport(),
     demosPerLeadReport(),
+    onboardingReport(),
   ]);
   const {
     settings, activityTotals, roleDaily, funnel, revenue, revenueCollected,
@@ -198,6 +201,8 @@ export default async function ActivityPage() {
           ])}
         />
       </Card>
+
+      <OnboardingReview report={onboarding} />
 
       <Section title="Monthly MQLs">
         <Card>

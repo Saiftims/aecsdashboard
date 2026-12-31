@@ -47,11 +47,12 @@ import {
   type Verdict,
 } from "@/lib/demo-outcome";
 import { bookingKey, bookingsToAnnounce, demoBookedMessage, pruneAnnounced, type NewBooking } from "@/lib/demo-booked";
+import { CS_SESSIONS_KEY, csSessionType, isFirstSession, loadCsSessions, mergeSessions, sameSessions, type CsSession, type CsSessionType } from "@/lib/cs-sessions";
 import { env } from "@/lib/env";
 import { hsClearProperties, hsDelete, hsUpdateProperties } from "@/lib/hubspot/client";
 import { guardStageMove } from "@/lib/hubspot/stage-history";
 import { OPEN_SALES_STAGES, SALES_STAGE_LABELS, SALES_STAGES } from "@/lib/hubspot/stages";
-import { loadSettings } from "@/lib/settings";
+import { loadSettings, saveSetting } from "@/lib/settings";
 import { DEMO_DM_EMAIL, postToSales, sendDm } from "@/lib/slack/channels";
 import { must, selectAll, supabaseService } from "@/lib/supabase/server";
 
@@ -76,19 +77,12 @@ export const INTERVIEW_EVENT_TYPES = new Set<string>([
 
 export function isInterviewEvent(ev: CalendlyEvent): boolean {
   if (ev.start_time < INTERVIEW_FROM) return false;
+  // Saif helps run onboarding and training; those guests are customers and must
+  // never be purged as candidates.
+  if (csSessionType(ev)) return false;
   if (INTERVIEW_EVENT_TYPES.has(ev.event_type ?? "")) return true;
   return (ev.event_memberships ?? []).some((m) =>
     INTERVIEW_HOSTS.has(m.user ?? "") || INTERVIEW_HOSTS.has((m.user_email ?? "").toLowerCase()));
-}
-
-/** An onboarding / case-submission call is not a demo: it must not re-date the
- * demo or count as one. Chris's "Case Submission Call" is the one link the team
- * uses; one-off events are recognised by name. */
-export const ONBOARDING_EVENT_TYPES = new Set<string>([
-  "https://api.calendly.com/event_types/6b6dbd7d-29b7-420c-bfb2-d2c139fc6385",
-]);
-export function isOnboardingEvent(ev: { event_type?: string; name?: string }): boolean {
-  return ONBOARDING_EVENT_TYPES.has(ev.event_type ?? "") || /\bonboarding\b|\bcase submission\b/i.test(ev.name ?? "");
 }
 
 /** Deals a candidate may hold and still be purged: nothing a human has
@@ -400,7 +394,11 @@ export async function syncCalendly(opts: { dryRun?: boolean; autoMoves?: boolean
 
   // 2. invitees per event -> per-email aggregation
   const people = new Map<string, Booked>();
+  // Customer sessions (`lib/cs-sessions.ts`) are not demos: they must not
+  // re-date the demo or count as one. The first sessions also feed the sales
+  // deal's onboarding fields (3b).
   const onboarding = new Map<string, Booked>();
+  const booked: { uri: string; type: CsSessionType; email: string; name: string; bookedAt: string | null; slot: BookedSlot }[] = [];
   const newBookings: NewBooking[] = [];
   // Interview invitees: email -> name as booked (HubSpot's integration names
   // a contact-less deal after the invitee, so the name is the only key then).
@@ -421,7 +419,19 @@ export async function syncCalendly(opts: { dryRun?: boolean; autoMoves?: boolean
         interviewees.set(email, (inv.name ?? "").trim());
         continue;
       }
-      const bucket = isOnboardingEvent(ev) ? onboarding : people;
+      const type = csSessionType(ev);
+      if (type) {
+        if (email.endsWith("@silentwitness.ai")) continue;
+        booked.push({
+          uri: ev.uri, type, email, name: (inv.name ?? "").trim(), bookedAt: ev.created_at ?? null,
+          slot: {
+            start, end: ev.end_time ? new Date(ev.end_time) : new Date(start.getTime() + 30 * 60 * 1000),
+            markedNoShow: !(inv.no_show === null || inv.no_show === undefined), hosts,
+          },
+        });
+        if (!isFirstSession(type)) continue;
+      }
+      const bucket = type ? onboarding : people;
       if (bucket === people && ev.created_at) {
         newBookings.push({
           uri: ev.uri, email, name: (inv.name ?? "").trim(), start, bookedAt: new Date(ev.created_at),
@@ -450,11 +460,12 @@ export async function syncCalendly(opts: { dryRun?: boolean; autoMoves?: boolean
   // 3. map email -> contact -> deal (from cache), stamp date & enforce stage
   // selectAll: `contacts` is ~2,000 rows and a plain select stops at 1,000,
   // so half the invitees silently matched no contact.
-  const [contacts, deals] = await Promise.all([
+  const [contacts, deals, companies] = await Promise.all([
     selectAll<{ hubspot_id: string; email: string | null; company_hubspot_id: string | null }>(
       "contacts", "hubspot_id, email, company_hubspot_id"),
     selectAll<{ hubspot_id: string; name: string | null; primary_contact_id: string | null; company_hubspot_id: string | null; properties: Record<string, unknown> | null; stage: string | null }>(
       "deals", "hubspot_id, name, primary_contact_id, company_hubspot_id, properties, stage"),
+    selectAll<{ hubspot_id: string; domain: string | null }>("companies", "hubspot_id, domain"),
   ]);
   const contactByEmail = new Map(
     contacts.filter((c) => c.email).map((c) => [c.email!.toLowerCase(), c.hubspot_id]),
@@ -470,6 +481,31 @@ export async function syncCalendly(opts: { dryRun?: boolean; autoMoves?: boolean
   }
 
   const evidence = await loadDemoEvidence(minStart, now);
+
+  // Customer sessions: which firm, and did it run. A case manager is often new
+  // to HubSpot, so the firm's email domain stands in for a contact link.
+  const companyByContact = new Map(contacts.map((c) => [c.hubspot_id, c.company_hubspot_id]));
+  const companiesByDomain = new Map<string, string[]>();
+  for (const c of companies) {
+    const dom = (c.domain ?? "").trim().toLowerCase().replace(/^www\./, "");
+    if (dom) companiesByDomain.set(dom, [...(companiesByDomain.get(dom) ?? []), c.hubspot_id]);
+  }
+  const sessions: CsSession[] = booked.map((b) => {
+    const contactId = contactByEmail.get(b.email) ?? "";
+    const mine = dealsByContact.get(contactId) ?? [];
+    const sameDomain = companiesByDomain.get(firmDomainOf(b.email) ?? "") ?? [];
+    const outcome = b.slot.start > now ? null : judgeDemo({
+      now, markedAttended: false,
+      slots: [slotFacts(evidence, b.slot, { email: b.email, name: b.name, contactId, dealIds: mine.map((d) => d.hubspot_id) })],
+    }).outcome;
+    return {
+      uri: b.uri, type: b.type, email: b.email, name: b.name, bookedAt: b.bookedAt,
+      companyId: companyByContact.get(contactId) ?? mine.find((d) => d.company_hubspot_id)?.company_hubspot_id
+        ?? (sameDomain.length === 1 ? sameDomain[0] : null),
+      start: b.slot.start.toISOString(), end: b.slot.end.toISOString(),
+      status: b.slot.start > now ? "upcoming" : outcome === "attended" ? "held" : outcome === "no_show" ? "missed" : "unconfirmed",
+    };
+  });
   // The override is for previewing the moves (dry run) before they are on.
   const autoMoves = opts.dryRun && opts.autoMoves !== undefined ? opts.autoMoves : (await loadSettings()).autoStageMoves;
   const judgements: DemoJudgement[] = [];
@@ -561,7 +597,7 @@ export async function syncCalendly(opts: { dryRun?: boolean; autoMoves?: boolean
       await must(`deals demo-date update ${deal.hubspot_id}`, sb.from("deals").update(patch).eq("hubspot_id", deal.hubspot_id));
     }
   }
-  if (opts.dryRun) return { events: events.length, invitees: people.size, judgements };
+  if (opts.dryRun) return { events: events.length, invitees: people.size, judgements, sessions };
 
   // 3b. Onboarding calls: record date, appointment and outcome on the deal.
   // `sync/stage-moves.ts` moves the deal from these fields.
@@ -711,10 +747,14 @@ export async function syncCalendly(opts: { dryRun?: boolean; autoMoves?: boolean
   const demosAnnounced = await announceNewBookings(newBookings, contactByEmail, dealsByContact, now);
 
   // 5. interviews out of the CRM (see header).
-  const interviews = await purgeInterviews(interviewees, new Map([...people, ...onboarding]), contacts, deals);
+  const interviews = await purgeInterviews(interviewees, new Map<string, unknown>([...people, ...booked.map((b) => [b.email, b] as const)]), contacts, deals);
+
+  const before = await loadCsSessions();
+  const merged = mergeSessions(before, sessions, minStart, now);
+  if (!sameSessions(merged, before)) await saveSetting(CS_SESSIONS_KEY, merged);
 
   return {
-    events: events.length, invitees: people.size, onboardingInvitees: onboarding.size, onboardingUpdated, demoDatesUpdated: updated,
+    events: events.length, invitees: people.size, csSessions: sessions.length, onboardingUpdated, demoDatesUpdated: updated,
     markedAttended: attended, flaggedNoShow: noShows, noShowRebooked: rebooked,
     movedBackToBooked, leftWhereAPersonPutIt: leftByHand, handMovedStamped: handMoved, demosAnnounced, ...interviews,
   };

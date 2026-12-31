@@ -6,6 +6,7 @@
  * `?csBackfill=1` opens the CS deals for existing customers, switch on or off
  * (owner's approval first). Existing deals are otherwise moved by the one-off migration.
  */
+import { loadCsSessions, type CsSession } from "@/lib/cs-sessions";
 import { hsCreateObject, hsUpdateProperties, ASSOC } from "@/lib/hubspot/client";
 import { guardStageMove } from "@/lib/hubspot/stage-history";
 import { CS_PIPELINE_ID, CS_STAGE_LABELS, SALES_STAGE_LABELS, SALES_STAGES } from "@/lib/hubspot/stages";
@@ -29,11 +30,12 @@ interface CsRow { hubspot_id: string; stage: string | null; company_hubspot_id: 
 const str = (p: Props, k: string) => { const v = p?.[k]; return v === null || v === undefined || v === "" ? null : String(v); };
 
 export async function planStageMoves(now = new Date()) {
-  const [companies, deals, cases, csDeals] = await Promise.all([
+  const [companies, deals, cases, csDeals, sessions] = await Promise.all([
     selectAll<CompanyRow>("companies", "hubspot_id, name, properties"),
     selectAll<DealRow>("deals", "hubspot_id, name, stage, company_hubspot_id, primary_contact_id, hs_created_at, properties"),
     selectAll<{ sw_id: string; company_hubspot_id: string | null; submitted_date: string | null }>("cases", "sw_id, company_hubspot_id, submitted_date", "sw_id"),
     selectAll<CsRow>("cs_deals", "hubspot_id, stage, company_hubspot_id, hs_created_at"),
+    loadCsSessions(),
   ]);
   const { paid, subs } = await loadPaidFirms({ companies, deals });
 
@@ -60,6 +62,9 @@ export async function planStageMoves(now = new Date()) {
     if (d.company_hubspot_id) csBy.set(d.company_hubspot_id, d);
   }
 
+  const sessionsBy = new Map<string, CsSession[]>();
+  for (const s of sessions) if (s.companyId) sessionsBy.set(s.companyId, [...(sessionsBy.get(s.companyId) ?? []), s]);
+
   const today = now.toISOString().slice(0, 10);
   const moves: StageMove[] = loose.flatMap((d) => planOnboarding(d, today));
   for (const c of companies) {
@@ -74,6 +79,7 @@ export async function planStageMoves(now = new Date()) {
       cancelledAt: live.length ? null : dead[dead.length - 1] ?? null,
       firstCaseAt: span?.first ?? null, lastCaseAt: span?.last ?? null,
       sales: salesBy.get(c.hubspot_id) ?? [], cs: cs ? { id: cs.hubspot_id, stage: cs.stage } : null,
+      sessions: sessionsBy.get(c.hubspot_id) ?? [],
     };
     moves.push(...planFirm(f, now));
   }

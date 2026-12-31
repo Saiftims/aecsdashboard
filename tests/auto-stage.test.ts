@@ -1,7 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { planOutcomeWrite } from "@/lib/demo-outcome";
 import { SALES_STAGES as S } from "@/lib/hubspot/stages";
-import { isOnboardingEvent } from "@/lib/sync/calendly";
 
 const plan = (verdict: "attended" | "no_show" | null, over: Partial<Parameters<typeof planOutcomeWrite>[0]> = {}) =>
   planOutcomeWrite({ verdict, hasUpcoming: false, curCompleted: false, curOutcome: "", curStage: S.demoScheduled, autoMoves: true, ...over });
@@ -31,14 +30,5 @@ describe("automatic demo moves", () => {
   });
   it("keeps the old behaviour while the switch is off", () => {
     expect(plan("no_show", { autoMoves: false })).toEqual({ sw_demo_outcome: "no_show" });
-  });
-});
-
-describe("isOnboardingEvent", () => {
-  it("knows an onboarding call from a demo", () => {
-    expect(isOnboardingEvent({ name: "Silent Witness onboarding" })).toBe(true);
-    expect(isOnboardingEvent({ name: "Case Submission Call" })).toBe(true);
-    expect(isOnboardingEvent({ name: "30 Minute Meeting" })).toBe(false);
-    expect(isOnboardingEvent({ name: "Silent Witness Discovery & Next Steps" })).toBe(false);
   });
 });

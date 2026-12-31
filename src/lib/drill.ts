@@ -3,7 +3,7 @@
 import { differenceInDays, subDays } from "date-fns";
 import { bucketOf, isOutreach, isSms } from "@/lib/activity-channels";
 import { demosPerLeadReport, pctOf } from "@/lib/demos-per-lead";
-import { FUNNEL, SALES_STAGE_LABELS, SALES_STAGES, stageRank } from "@/lib/hubspot/stages";
+import { CS_STAGE_LABELS, FUNNEL, SALES_STAGE_LABELS, SALES_STAGES, stageRank } from "@/lib/hubspot/stages";
 import { LEAD_SOURCES, leadsReport } from "@/lib/leads";
 import { CHANNEL_WORD, fmtHours, speedToLeadReport } from "@/lib/speed-to-lead";
 import { loadSettings } from "@/lib/settings";
@@ -13,6 +13,7 @@ import {
   monthlyRevenueBreakdown, retentionReport,
   type ActivityRow, type CompanyRow, type DealRow, type RetentionMember,
 } from "@/lib/queries";
+import { enteredStageAt, type StageDeal } from "@/lib/onboarding-report";
 import { selectAll, supabaseService } from "@/lib/supabase/server";
 
 export interface DrillRow {
@@ -417,6 +418,25 @@ function pipelineStageMetric(stageId: string) {
   return label ? { label, rows: stageMetric(stageId) } : undefined;
 }
 
+/** Customers in one Customer Success stage, longest there first. */
+async function csStageDrill(stageId: string): Promise<DrillResult | null> {
+  const label = CS_STAGE_LABELS[stageId];
+  if (!label) return null;
+  const deals = await selectAll<StageDeal>("cs_deals", "hubspot_id, name, stage, company_hubspot_id, properties");
+  const now = new Date();
+  return {
+    label,
+    rows: deals.filter((d) => d.stage === stageId)
+      .map((d) => ({ d, at: enteredStageAt(d) }))
+      .sort((a, b) => (a.at ?? "").localeCompare(b.at ?? ""))
+      .map(({ d, at }) => ({
+        title: (d.name ?? d.hubspot_id).replace(/ - Customer Success$/, ""),
+        subtitle: at ? `${differenceInDays(now, new Date(at))} days in this stage` : undefined,
+        companyId: d.company_hubspot_id, dealId: d.hubspot_id, when: at,
+      })),
+  };
+}
+
 /** Activation-stage drills, e.g. metric=activation_at_risk. */
 function activationMetric(stage: string) {
   return {
@@ -731,6 +751,7 @@ export async function drill(metric: string, ownerId?: string | null): Promise<Dr
   if (/^(rev|use)(cohort|billing)_/.test(metric)) return revenueDrill(metric);
   if (metric.startsWith("month_")) return monthDrill(metric);
   if (metric === "leads_7d") return leadsDrill();
+  if (metric.startsWith("cs_stage_")) return csStageDrill(metric.slice("cs_stage_".length));
   if (metric === "speed_to_lead") return speedToLeadDrill();
   if (metric === "demos_per_lead") return demosPerLeadDrill();
 

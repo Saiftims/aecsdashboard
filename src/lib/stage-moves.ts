@@ -4,9 +4,16 @@
  * this covers onboarding, payment, first case and cancellation, in both the
  * Sales and the Customer Success (CS) pipeline.
  *
+ * What a customer books moves the CS deal (owner, 2026-12-30): a first session
+ * to its Scheduled stage and, once held, to First Case Submission Pending; a
+ * training to Team Onboarding In Progress and, once held with a first case in,
+ * to Activated; a held account review confirms Active Account. A booking never
+ * moves a customer backwards.
+ *
  * Every move has a KEY naming the fact. The runner records the key and never
  * acts on it again, so a deal a person has since moved stays where they put it.
  */
+import { isFirstSession, isTraining, type CsSession } from "@/lib/cs-sessions";
 import { CS_STAGES as CS, OPEN_SALES_STAGES, SALES_STAGES as S } from "@/lib/hubspot/stages";
 
 const DAY = 86_400_000;
@@ -28,6 +35,8 @@ export interface MoveFirm {
   lastCaseAt: string | null;
   sales: MoveSalesDeal[];
   cs: MoveCsDeal | null;
+  /** What the firm booked through the customer links. */
+  sessions: CsSession[];
 }
 export interface StageMove {
   key: string;
@@ -60,6 +69,16 @@ const day = (v: string | null) => (v ?? "").slice(0, 10);
 /** Days without a case after which a firm needs CS to reach out. */
 export const QUIET_DAYS = 60;
 
+/** The session that says where things stand: the next one booked, else the last. */
+function currentSession(sessions: CsSession[]): CsSession | null {
+  const byStart = [...sessions].sort((a, b) => a.start.localeCompare(b.start));
+  return byStart.find((s) => s.status === "upcoming") ?? byStart[byStart.length - 1] ?? null;
+}
+const lastHeld = (sessions: CsSession[]) => currentSession(sessions.filter((s) => s.status === "held"));
+const scheduledStage = (s: CsSession) => (s.type === "discovery" ? CS.discoveryCallScheduled : CS.attorneyOnboardingScheduled);
+const sessionName = (s: CsSession) =>
+  ({ attorney: "attorney onboarding", discovery: "discovery call", case_manager: "case manager training", intake: "intake training", review: "account review" })[s.type];
+
 /** Where a firm's CS deal starts, from everything known about it today. */
 export function csStartStage(f: MoveFirm, now: Date): { stage: string; why: string } | null {
   const deal = onboardingDeal(f.sales);
@@ -71,6 +90,18 @@ export function csStartStage(f: MoveFirm, now: Date): { stage: string; why: stri
     if (now.getTime() - Date.parse(f.firstCaseAt) < 30 * DAY) return { stage: CS.firstCaseSubmitted, why: `first case ${day(f.firstCaseAt)}` };
     return { stage: CS.activeAccount, why: `last case ${quiet} days ago` };
   }
+  // Sessions of a firm whose deals are all lost or parked are history.
+  const live = !!f.paid || !f.sales.length || f.sales.some((d) => OPEN_SALES_STAGES.has(d.stage ?? "") || d.stage === S.closedWon);
+  const first = live ? currentSession(f.sessions.filter((s) => isFirstSession(s.type))) : null;
+  // Nothing says whether it ran: a result the rep recorded on the deal decides.
+  const recorded = !!deal && (!!deal.onboardingOutcome || deal.stage === S.onboardingNoShow || deal.stage === S.onboardingCompleted);
+  if (first && !(first.status === "unconfirmed" && recorded)) {
+    if (first.status === "held") return { stage: CS.firstCasePending, why: `${sessionName(first)} held ${day(first.start)}, no case yet` };
+    if (first.status === "missed") return { stage: CS.onboardingNoShow, why: `missed ${sessionName(first)} ${day(first.start)}` };
+    return { stage: scheduledStage(first), why: `${sessionName(first)} booked for ${day(first.start)}` };
+  }
+  const training = live ? currentSession(f.sessions.filter((s) => isTraining(s.type) && s.status !== "missed")) : null;
+  if (training) return { stage: CS.teamOnboarding, why: `${sessionName(training)} booked for ${day(training.start)}` };
   if (deal?.stage === S.onboardingNoShow || (deal?.onboardingOutcome === "no_show" && deal.stage !== S.onboardingCompleted)) {
     return { stage: CS.onboardingNoShow, why: "missed the onboarding appointment" };
   }
@@ -159,10 +190,45 @@ export function planFirm(f: MoveFirm, now: Date): StageMove[] {
     out.push(cs(`cs_paused:${f.pausedSubId}`, CS.cancelledOrPaused, "Stripe plan paused"));
     return out;
   }
-  if (f.firstCaseAt) {
-    if (CS_BEFORE_CASE.has(stage)) out.push(cs("cs_first_case", CS.firstCaseSubmitted, `first case ${day(f.firstCaseAt)}`, f.firstCaseAt));
+  if (f.firstCaseAt && CS_BEFORE_CASE.has(stage)) {
+    out.push(cs("cs_first_case", CS.firstCaseSubmitted, `first case ${day(f.firstCaseAt)}`, f.firstCaseAt));
     return out;
   }
+  const bySession = (fact: string, s: CsSession, to: string, why: string, factAt: string | null) =>
+    out.push(cs(`${fact}:${s.type}:${s.start.slice(0, 16)}`, to, why, factAt));
+  const firsts = f.sessions.filter((s) => isFirstSession(s.type));
+  const first = currentSession(firsts);
+  const trainings = f.sessions.filter((s) => isTraining(s.type) && s.status !== "missed");
+  const training = currentSession(trainings), trained = lastHeld(trainings);
+  const review = lastHeld(f.sessions.filter((s) => s.type === "review"));
+
+  if (f.firstCaseAt && review && (stage === CS.firstCaseSubmitted || stage === CS.activated)) {
+    bySession("cs_review_held", review, CS.activeAccount, `account review held ${day(review.start)}`, review.end);
+    return out;
+  }
+  if (f.firstCaseAt && trained && training?.status !== "upcoming" && (stage === CS.firstCaseSubmitted || stage === CS.teamOnboarding)) {
+    const factAt = Date.parse(f.firstCaseAt) > Date.parse(trained.end) ? f.firstCaseAt : trained.end;
+    bySession("cs_trained", trained, CS.activated, `${sessionName(trained)} held ${day(trained.start)} and first case in`, factAt);
+    return out;
+  }
+  if (training && first?.status !== "upcoming" && (CS_BEFORE_CASE.has(stage) || stage === CS.firstCaseSubmitted)) {
+    bySession("cs_training_booked", training, CS.teamOnboarding, `${sessionName(training)} booked for ${day(training.start)}`, training.bookedAt);
+    return out;
+  }
+  if (f.firstCaseAt) return out;
+  if (first && first.status !== "unconfirmed") {
+    const waiting = CS_APPOINTMENT.has(stage) || stage === CS.onboardingNoShow;
+    if (first.status === "held") {
+      if (waiting) bySession("cs_session_held", first, CS.firstCasePending, `${sessionName(first)} held ${day(first.start)}`, first.end);
+    } else if (first.status === "missed") {
+      if (CS_APPOINTMENT.has(stage)) bySession("cs_session_missed", first, CS.onboardingNoShow, `missed ${sessionName(first)} ${day(first.start)}`, first.end);
+    } else if (first.status === "upcoming" && stage !== scheduledStage(first) &&
+      (waiting || (stage === CS.firstCasePending && !lastHeld(firsts)))) {
+      bySession("cs_session_booked", first, scheduledStage(first), `${sessionName(first)} booked for ${day(first.start)}`, first.bookedAt);
+    }
+    return out;
+  }
+  // No session, or none with a known result: what the sales deal says.
   const d = onboardingDeal(f.sales), date = day(d?.onboardingDate ?? null);
   if (!d || !date) return out;
   if (d.onboardingOutcome === "no_show") {

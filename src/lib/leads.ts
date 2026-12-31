@@ -7,6 +7,7 @@
  * undercounts the other way - it never sees website forms, Calendly bookings
  * or leads a rep adds. So the window is read live from HubSpot (deals created
  * plus contacts that converted) and merged with the sheet, keyed by person. */
+import { isCustomerStaffDeal, loadCsSessions } from "@/lib/cs-sessions";
 import { hsAssociationsBatch, hsRequest, type HsObject } from "@/lib/hubspot/client";
 import { SALES_PIPELINE_ID } from "@/lib/hubspot/stages";
 import { inHouseQualified } from "@/lib/meta/campaigns";
@@ -136,7 +137,7 @@ export async function collectLeads(since: Date, now = new Date(), scopeOf: (at: 
   const sinceIso = since.toISOString();
   const leads: Lead[] = [];
   try {
-    const [deals, converted, sheet, metaApi] = await Promise.all([
+    const [deals, converted, sheet, metaApi, sessions] = await Promise.all([
       searchAll("deals", [{ filters: [
         { propertyName: "createdate", operator: "GTE", value: sinceIso },
         { propertyName: "pipeline", operator: "EQ", value: SALES_PIPELINE_ID },
@@ -147,6 +148,7 @@ export async function collectLeads(since: Date, now = new Date(), scopeOf: (at: 
       ], CONTACT_PROPS),
       loadMetaSheetRows(),
       loadMetaApiLeads(now.toISOString()),
+      loadCsSessions(),
     ]);
     const newDeals = deals.filter((d) =>
       !NOT_A_LEAD.test(d.properties.dealname ?? "") && !d.properties.sw_activation_stage);
@@ -220,7 +222,10 @@ export async function collectLeads(since: Date, now = new Date(), scopeOf: (at: 
       else if (keys.some((k) => sheetBooking.has(k))) source = "metaBooking";
       else if (/^contact form/i.test(name)) source = "website";
       else if (/^wait list/i.test(name)) source = "waitList";
-      else if (/calendly|groiwth/i.test(app)) source = "calendly";
+      else if (/calendly|groiwth/i.test(app)) {
+        if (isCustomerStaffDeal(sessions, emailsOf(c), created)) continue;
+        source = "calendly";
+      }
       else if (src === "CRM_UI" || src === "IMPORT") source = "repAdded";
       else source = "other";
       remember(at, keys);
